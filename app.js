@@ -405,7 +405,7 @@ function signaux(p) {
   let vis = [];
   if (p.slug && p.suivi_visites) {
     vis = S.visites ? S.visites[p.slug] || [] : (p.signaux.visites || []).map((v) => ({ d: new Date(v.quand), e: v.e, appareil: v.appareil, ville: v.ville }));
-    vis = vis.filter((v) => !envoi || v.d >= envoi);
+    vis = envoi ? vis.filter((v) => v.d >= envoi) : []; // avant l'envoi du mail = tests internes (agent, QA)
   }
   const n = { vue: 0, video: 0, calcul: 0 };
   for (const v of vis) n[v.e] = (n[v.e] || 0) + 1;
