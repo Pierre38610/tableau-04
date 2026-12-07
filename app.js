@@ -1,0 +1,1048 @@
+/* Tableau 04 : pilotage de la prospection paysagistes (projet 04).
+ *
+ * Site statique public SANS données : tout est lu dans le dépôt PRIVÉ (API GitHub) avec un jeton gardé sur l'appareil
+ * (PC et téléphone de Pierre). Sans jeton, le site n'affiche rien.
+ *   suivi/donnees.json  ← écrit par les agents (4 h, 8 h, dimanche) : prospects, fiches, signaux, automatisation, script
+ *   suivi/appels.json   ← écrit par CE site : journal des appels (append-only, fusion par id, jamais d'écrasement)
+ *   visites en direct   ← Worker suivi-tableau (KV des démos), même jeton
+ * La logique etatProspect() est la copie de etat_appels() dans automation/tableau.py (brief de 8 h) : modifier les deux.
+ */
+"use strict";
+
+const CONFIG = {
+  depot: "Pierre38610/paysagistes-automatisation",
+  branche: "main",
+  donnees: "suivi/donnees.json",
+  appels: "suivi/appels.json",
+  pilotage: "automation/pilotage.toml",
+  visites: "https://suivi-tableau.pierrecassagnettes.workers.dev/visites",
+  rafraichir: 120000,
+};
+const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil" };
+
+const RESULTATS = [
+  { k: "pas_repondu", l: "Pas répondu", g: "non" },
+  { k: "messagerie", l: "Messagerie (message laissé)", g: "non" },
+  { k: "barrage", l: "Secrétariat / absent", g: "non" },
+  { k: "rappeler", l: "Répondu : rappeler plus tard", g: "oui", date: "obligatoire" },
+  { k: "interesse", l: "Répondu : intéressé", g: "oui", date: "option" },
+  { k: "rdv", l: "Répondu : RDV pris", g: "oui", date: "obligatoire" },
+  { k: "pas_interesse", l: "Répondu : pas intéressé", g: "fin" },
+  { k: "ne_plus_contacter", l: "Refus net : ne plus contacter", g: "fin" },
+  { k: "mauvais_numero", l: "Mauvais numéro", g: "fin" },
+];
+const RES = Object.fromEntries(RESULTATS.map((r) => [r.k, r]));
+const AUTRES = [
+  { k: "sms", l: "SMS envoyé", ic: "💬" },
+  { k: "mail_cloture", l: "Mail de clôture envoyé", ic: "✉️" },
+  { k: "rappel_planifie", l: "Planifier un rappel", ic: "⏰", date: "obligatoire" },
+  { k: "rdv_fait", l: "RDV / démo faite", ic: "🤝", date: "option" },
+  { k: "signe", l: "Client signé", ic: "🎉" },
+  { k: "note", l: "Note", ic: "📝" },
+];
+const TYPES = Object.fromEntries(AUTRES.map((a) => [a.k, a]));
+const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
+const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
+const ETAPES = ["appel1", "appel2", "cloture"];
+const ETAPE_L = { appel1: "1er appel", appel2: "2e appel", cloture: "Mail de clôture", rappel: "Rappel", rdv: "RDV" };
+const ETATS = {
+  a_appeler: { l: "À appeler", c: "info" },
+  en_cours: { l: "Relances en cours", c: "" },
+  a_rappeler: { l: "À rappeler", c: "tiede" },
+  interesse: { l: "Intéressé", c: "vert" },
+  rdv: { l: "RDV", c: "vert" },
+  client: { l: "Client 🎉", c: "vert" },
+  ferme: { l: "Pas intéressé", c: "rouge" },
+  sans_suite: { l: "Sans suite", c: "" },
+  programme: { l: "Mail programmé", c: "info" },
+  pret: { l: "Démo prête", c: "" },
+  stock: { l: "À contacter", c: "" },
+  autre: { l: "Autre", c: "" },
+};
+const OBJECTIONS = ["Pas le moment", "Pas le principe", "Trop cher", "A déjà un outil", "Assez de travail", "Site géré par une agence", "Envoyez un mail"];
+const JOURS = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
+const JOURS_LONG = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
+
+const S = {
+  jeton: localStorage.getItem(LS.jeton) || "",
+  donnees: lireLS(LS.donnees),
+  journal: lireLS(LS.journal) || { version: 1, prospects: {} },
+  sha: null,
+  visites: null, // {slug: [{d, e, appareil, ville}]} en direct ; null = indisponible (on prend donnees.json)
+  vue: "jour",
+  filtre: "contactes",
+  vague: "",
+  tri: "action",
+  recherche: "",
+  ouvert: null,
+  scriptPour: "",
+  sync: { etat: "ok", texte: "", quand: null },
+  erreurVisites: "",
+  enCours: false,
+  saisie: false, // un formulaire de la fiche est en cours de remplissage : la synchro ne le réaffiche pas
+};
+const COPIES = [];
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Outils
+// ---------------------------------------------------------------------------------------------------------------------
+function lireLS(k) { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch { return null; } }
+function ecrireLS(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* quota */ } }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function $(sel, root = document) { return root.querySelector(sel); }
+function pad(n) { return String(n).padStart(2, "0"); }
+function isoDate(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
+function isoLocal(d = new Date()) {
+  const o = -d.getTimezoneOffset();
+  return `${isoDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${o >= 0 ? "+" : "-"}${pad(Math.floor(Math.abs(o) / 60))}:${pad(Math.abs(o) % 60)}`;
+}
+function auj() { return isoDate(new Date()); }
+function ajoutJours(iso, n) { const d = new Date(iso + "T12:00"); d.setDate(d.getDate() + n); return isoDate(d); }
+function prochainOuvre(iso) { let d = ajoutJours(iso, 1); while ([0, 6].includes(new Date(d + "T12:00").getDay())) d = ajoutJours(d, 1); return d; }
+function jourCourt(iso) {
+  if (!iso) return "";
+  const d = new Date(iso.slice(0, 10) + "T12:00");
+  const a = auj();
+  if (iso.slice(0, 10) === a) return "aujourd'hui";
+  if (iso.slice(0, 10) === ajoutJours(a, 1)) return "demain";
+  if (iso.slice(0, 10) === ajoutJours(a, -1)) return "hier";
+  return `${JOURS[d.getDay()]} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+}
+function quandCourt(d) {
+  if (!(d instanceof Date)) d = new Date(d);
+  if (isNaN(d)) return "";
+  return `${jourCourt(isoDate(d))} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function appareil() {
+  let a = localStorage.getItem(LS.appareil);
+  if (!a) { a = /iphone|android|mobile/i.test(navigator.userAgent) ? "téléphone" : "PC"; localStorage.setItem(LS.appareil, a); }
+  return a;
+}
+function telUri(tel) {
+  let d = String(tel || "").replace(/[^\d+]/g, "");
+  if (d.startsWith("0")) d = "+33" + d.slice(1);
+  return d;
+}
+function avecMoi(u) {
+  try {
+    const x = new URL(u);
+    if (/^demo-[a-z0-9-]+\.signalcraftapps\.com$/.test(x.hostname) || /\.pages\.dev$/.test(x.hostname)) x.searchParams.set("moi", "1");
+    return x.toString();
+  } catch { return u; }
+}
+function lien(u, txt) { return `<a href="${esc(avecMoi(u))}" target="_blank" rel="noopener noreferrer">${txt}</a>`; }
+function toast(t, ms = 2600) {
+  const el = $("#toast");
+  el.textContent = t;
+  el.hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => (el.hidden = true), ms);
+}
+function b64VersTexte(b64) {
+  const bin = atob(String(b64).replace(/\s/g, ""));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+function texteVersB64(t) {
+  const o = new TextEncoder().encode(t);
+  let bin = "";
+  for (let i = 0; i < o.length; i += 0x8000) bin += String.fromCharCode.apply(null, o.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Markdown (fiches, script, journaux) : sous-ensemble suffisant, tout est échappé
+// ---------------------------------------------------------------------------------------------------------------------
+function inline(s) {
+  const toks = [];
+  const garde = (h) => `\u0000${toks.push(h) - 1}\u0000`;
+  s = String(s ?? "");
+  s = s.replace(/`([^`]+)`/g, (_, c) => garde(`<code>${esc(c)}</code>`));
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, t, u) => (/^https?:/.test(u) ? garde(lien(u, esc(t))) : t));
+  s = s.replace(/https?:\/\/[^\s<>()«»"`]+[^\s<>()«»"`.,;:!?]/g, (u) => garde(lien(u, esc(u))));
+  s = esc(s);
+  s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  s = s.replace(/(^|[\s(])_([^_\n]+?)_(?=$|[\s).,;:])/g, "$1<i>$2</i>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, n) => toks[n]);
+}
+function boutonCopier(texte) { return `<button class="bouton petit copier" data-copier="${COPIES.push(texte) - 1}">Copier</button>`; }
+function md(src, perso = (x) => x) {
+  const L = String(src || "").replace(/\r/g, "").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < L.length) {
+    const l = L[i];
+    if (/^```/.test(l)) {
+      const buf = [];
+      i++;
+      while (i < L.length && !/^```/.test(L[i])) buf.push(L[i++]);
+      i++;
+      const t = perso(buf.join("\n"));
+      out.push(`<div class="copiable"><pre><code>${esc(t)}</code></pre>${boutonCopier(t)}</div>`);
+      continue;
+    }
+    if (/^\|/.test(l)) {
+      const rows = [];
+      while (i < L.length && /^\|/.test(L[i])) { if (!/^\|\s*:?-/.test(L[i])) rows.push(L[i].trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim())); i++; }
+      const [h, ...b] = rows;
+      out.push(`<table><thead><tr>${(h || []).map((c) => `<th>${inline(perso(c))}</th>`).join("")}</tr></thead><tbody>${b.map((r) => `<tr>${r.map((c) => `<td>${inline(perso(c))}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      continue;
+    }
+    let m = /^(#{1,6})\s+(.*)/.exec(l);
+    if (m) { out.push(`<h4>${inline(perso(m[2]))}</h4>`); i++; continue; }
+    if (/^>\s?/.test(l)) {
+      const buf = [];
+      while (i < L.length && /^>\s?/.test(L[i])) buf.push(L[i++].replace(/^>\s?/, ""));
+      const t = perso(buf.join("\n"));
+      const brut = t.replace(/\*\*/g, "").replace(/^«\s*|\s*»$/g, "");
+      out.push(`<div class="copiable"><blockquote>${inline(t).replace(/\n/g, "<br>")}</blockquote>${boutonCopier(brut)}</div>`);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(l) || /^\s*\d+\.\s+/.test(l)) {
+      const ol = /^\s*\d+\./.test(l);
+      const buf = [];
+      while (i < L.length && (/^\s*[-*]\s+/.test(L[i]) || /^\s*\d+\.\s+/.test(L[i]))) buf.push(L[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+      out.push(`<${ol ? "ol" : "ul"}>${buf.map((x) => `<li>${inline(perso(x))}</li>`).join("")}</${ol ? "ol" : "ul"}>`);
+      continue;
+    }
+    if (!l.trim() || /^---+$/.test(l.trim())) { i++; continue; }
+    const buf = [];
+    while (i < L.length && L[i].trim() && !/^(```|\||#{1,6}\s|>|\s*[-*]\s+|\s*\d+\.\s+)/.test(L[i])) buf.push(L[i++]);
+    if (!buf.length) { buf.push(L[i++]); }
+    out.push(`<p>${inline(perso(buf.join(" ")))}</p>`);
+  }
+  return `<div class="md">${out.join("")}</div>`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GitHub (dépôt privé) et Worker des visites
+// ---------------------------------------------------------------------------------------------------------------------
+class ErreurAcces extends Error {}
+
+async function gh(chemin, opts = {}, accept = "application/vnd.github+json") {
+  const url = `https://api.github.com/repos/${CONFIG.depot}/contents/${chemin}` + (opts.method === "PUT" ? "" : `?ref=${CONFIG.branche}&_=${Date.now()}`);
+  const r = await fetch(url, {
+    ...opts,
+    cache: "no-store",
+    headers: { Authorization: `Bearer ${S.jeton}`, Accept: accept, "X-GitHub-Api-Version": "2022-11-28", ...(opts.headers || {}) },
+  });
+  if (r.status === 401 || r.status === 403) throw new ErreurAcces(`GitHub ${r.status}`);
+  return r;
+}
+async function lireDonnees() {
+  const r = await gh(CONFIG.donnees, {}, "application/vnd.github.raw+json");
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`donnees.json : ${r.status}`);
+  return r.json();
+}
+async function lireFichier(chemin) {
+  const r = await gh(chemin);
+  if (r.status === 404) return { texte: null, sha: null };
+  if (!r.ok) throw new Error(`${chemin} : ${r.status}`);
+  const j = await r.json();
+  return { texte: b64VersTexte(j.content || ""), sha: j.sha };
+}
+async function ecrireFichier(chemin, texte, sha, message) {
+  const body = { message, content: texteVersB64(texte), branch: CONFIG.branche };
+  if (sha) body.sha = sha;
+  const r = await gh(chemin, { method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+  if (r.status === 409 || r.status === 422) return { conflit: true };
+  if (!r.ok) throw new Error(`écriture ${chemin} : ${r.status}`);
+  const j = await r.json();
+  return { sha: j.content && j.content.sha };
+}
+async function lireVisites() {
+  try {
+    const r = await fetch(CONFIG.visites, { headers: { Authorization: `Bearer ${S.jeton}` }, cache: "no-store" });
+    if (!r.ok) throw new Error(`visites ${r.status}`);
+    const j = await r.json();
+    const res = {};
+    for (const e of j.evenements || []) (res[e.slug] ||= []).push({ d: new Date(e.quand), e: e.e, appareil: e.appareil, ville: e.ville });
+    for (const k in res) res[k].sort((a, b) => a.d - b.d);
+    S.erreurVisites = "";
+    return res;
+  } catch (e) {
+    S.erreurVisites = String(e.message || e);
+    return null;
+  }
+}
+
+// Journal : fusion sans perte (union par id ; une suppression gagne toujours)
+function fusion(a, b) {
+  const out = { version: 1, prospects: {} };
+  for (const src of [a, b]) {
+    for (const [cle, evs] of Object.entries((src && src.prospects) || {})) {
+      const m = (out.prospects[cle] ||= []);
+      for (const e of evs) {
+        const i = m.findIndex((x) => x.id === e.id);
+        if (i < 0) m.push({ ...e });
+        else m[i] = { ...m[i], ...e, supprime: !!(m[i].supprime || e.supprime) };
+      }
+    }
+  }
+  for (const k in out.prospects) out.prospects[k].sort((x, y) => (x.quand || "").localeCompare(y.quand || ""));
+  return out;
+}
+function attente() { return lireLS(LS.attente) || []; }
+function journalAttente() {
+  const j = { version: 1, prospects: {} };
+  for (const { cle, ev } of attente()) (j.prospects[cle] ||= []).push(ev);
+  return j;
+}
+
+async function pousser() {
+  const file = attente();
+  if (!file.length) return;
+  for (let essai = 0; essai < 4; essai++) {
+    const { texte, sha } = await lireFichier(CONFIG.appels);
+    const distant = texte ? JSON.parse(texte) : { version: 1, prospects: {} };
+    const j = fusion(distant, journalAttente());
+    j.maj = isoLocal();
+    const resume = file.slice(0, 3).map(({ cle, ev }) => `${nomDe(cle)} · ${libelleEv(ev)}`).join(" ; ") + (file.length > 3 ? ` (+${file.length - 3})` : "");
+    const r = await ecrireFichier(CONFIG.appels, JSON.stringify(j, null, 1) + "\n", sha, `tableau (${appareil()}) : ${resume}`);
+    if (r.conflit) continue;
+    const ids = new Set(file.map((x) => x.ev.id));
+    ecrireLS(LS.attente, attente().filter((x) => !ids.has(x.ev.id)));
+    S.journal = fusion(j, journalAttente());
+    S.sha = r.sha;
+    ecrireLS(LS.journal, S.journal);
+    return;
+  }
+  throw new Error("conflit d'écriture répété");
+}
+
+async function synchroniser(silencieux = false) {
+  if (!S.jeton || S.enCours) return;
+  S.enCours = true;
+  etatSync("attente", "Synchronisation…");
+  try {
+    await pousser();
+    const [d, jf, v, pt] = await Promise.all([lireDonnees(), lireFichier(CONFIG.appels), lireVisites(), lireFichier(CONFIG.pilotage).catch(() => ({}))]);
+    if (d) S.donnees = d;
+    if (S.donnees && pt && pt.texte) appliquerPilotage(pt.texte);
+    if (S.donnees) ecrireLS(LS.donnees, S.donnees);
+    const distant = jf.texte ? JSON.parse(jf.texte) : { version: 1, prospects: {} };
+    S.journal = fusion(distant, journalAttente());
+    S.sha = jf.sha;
+    ecrireLS(LS.journal, S.journal);
+    S.visites = v;
+    S.sync.quand = new Date();
+    const n = attente().length;
+    etatSync(n ? "erreur" : "ok", n ? `${n} en attente` : `À jour ${pad(S.sync.quand.getHours())}:${pad(S.sync.quand.getMinutes())}`);
+    rendre();
+  } catch (e) {
+    if (e instanceof ErreurAcces) {
+      etatSync("erreur", "Jeton refusé");
+      rendreAcces("GitHub refuse le jeton enregistré sur cet appareil (expiré ou supprimé ?). Colle un nouveau jeton.");
+    } else {
+      const n = attente().length;
+      etatSync("erreur", navigator.onLine === false ? `Hors ligne${n ? ` · ${n} en attente` : ""}` : `Erreur${n ? ` · ${n} en attente` : ""}`);
+      if (!silencieux) toast(`Synchronisation impossible : ${e.message || e}`);
+      rendre();
+    }
+  } finally {
+    S.enCours = false;
+  }
+}
+function etatSync(etat, texte) {
+  S.sync.etat = etat;
+  S.sync.texte = texte;
+  const b = $("#sync");
+  b.className = `sync ${etat === "ok" ? "" : etat}`;
+  $(".txt", b).textContent = texte;
+}
+
+async function enregistrer(cle, ev) {
+  ev.id = uid();
+  ev.quand = isoLocal();
+  ev.par = appareil();
+  const f = attente();
+  f.push({ cle, ev });
+  ecrireLS(LS.attente, f);
+  S.journal = fusion(S.journal, journalAttente());
+  S.saisie = false;
+  rendre();
+  await synchroniser(true);
+  toast(attente().length ? "Enregistré sur l'appareil (sera envoyé dès que possible)" : "Enregistré ✓");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Métier : état d'un prospect (copie de etat_appels() dans automation/tableau.py) et signaux
+// ---------------------------------------------------------------------------------------------------------------------
+function evenements(cle) { return ((S.journal.prospects || {})[cle] || []).filter((e) => !e.supprime).sort((a, b) => (a.quand || "").localeCompare(b.quand || "")); }
+
+function etatProspect(p, evs) {
+  const st = p.statut_csv || "";
+  if (/Ne plus contacter/i.test(st) && !evs.some((e) => e.type === "signe")) return { etat: "ferme", prochaine: null, fin: "Ne plus contacter (CSV)" };
+  const envoye = p.envoi && new Date(p.envoi) <= new Date();
+  if (!p.n && !envoye) {
+    if (/^Mail programmé/.test(st)) return { etat: "programme", prochaine: null };
+    if (/^Démo \+ vidéo prêtes/.test(st)) return { etat: "pret", prochaine: null };
+    if (/^À contacter/.test(st)) return { etat: "stock", prochaine: null };
+    return { etat: "autre", prochaine: null };
+  }
+  if (evs.some((e) => e.type === "signe")) return { etat: "client", prochaine: null };
+  const appels = evs.filter((e) => e.type === "appel");
+  const dec = evs.filter((e) => e.type === "appel" || e.type === "rdv_fait");
+  const der = dec[dec.length - 1];
+  const res = der ? (der.type === "appel" ? der.resultat : "rdv_fait") : null;
+  if (FINAUX.has(res)) return { etat: "ferme", prochaine: null, fin: RES[res].l.replace(/^Répondu : |^Refus net : /, "") };
+  const raps = evs.filter((e) => "rappel" in e && (!der || (e.quand || "") >= (der.quand || "")));
+  const rappel = raps.length ? raps[raps.length - 1].rappel : null;
+  const proR = rappel ? { etape: res === "rdv" ? "rdv" : "rappel", date: rappel.slice(0, 10), heure: rappel.length > 10 ? rappel.slice(11, 16) : "" } : null;
+  if (["rdv", "interesse", "rappeler", "rdv_fait"].includes(res)) return { etat: res === "rdv" ? "rdv" : res === "rappeler" ? "a_rappeler" : "interesse", prochaine: proR };
+  const nb = Math.max(appels.length, (p.faits_md || []).filter((x) => x !== "cloture").length);
+  const etat = nb ? "en_cours" : "a_appeler";
+  if (proR) return { etat, prochaine: proR };
+  const cloture = evs.some((e) => e.type === "mail_cloture") || (p.faits_md || []).includes("cloture");
+  if (nb >= 2 && cloture) return { etat: "sans_suite", prochaine: null };
+  const etape = ETAPES[Math.min(nb, 2)];
+  return { etat, prochaine: { etape, date: (p.plan || {})[etape] || null, heure: "" } };
+}
+
+function signaux(p) {
+  const envoi = p.envoi ? new Date(p.envoi) : null;
+  let vis = [];
+  if (p.slug && p.suivi_visites) {
+    vis = S.visites ? S.visites[p.slug] || [] : (p.signaux.visites || []).map((v) => ({ d: new Date(v.quand), e: v.e, appareil: v.appareil, ville: v.ville }));
+    vis = vis.filter((v) => !envoi || v.d >= envoi);
+  }
+  const n = { vue: 0, video: 0, calcul: 0 };
+  for (const v of vis) n[v.e] = (n[v.e] || 0) + 1;
+  const rep = p.signaux.reponses || [];
+  const test = p.signaux.demo_testee || [];
+  const dates = [...vis.map((v) => v.d), ...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand))].filter((d) => !isNaN(d));
+  const derniere = dates.length ? new Date(Math.max(...dates)) : null;
+  const chaleur = rep.length || test.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
+  return { vis, n, rep, test, derniere, chaleur, suivi: !!(p.slug && p.suivi_visites) };
+}
+
+function enrichir(p) {
+  const evs = evenements(p.cle);
+  const et = etatProspect(p, evs);
+  const sig = signaux(p);
+  const appels = evs.filter((e) => e.type === "appel");
+  const dernierContact = evs.filter((e) => ["appel", "rdv_fait", "sms"].includes(e.type)).pop();
+  const contacte = !["programme", "pret", "stock", "autre"].includes(et.etat);
+  const nouveau = sig.derniere && (!dernierContact || sig.derniere > new Date(dernierContact.quand));
+  return { ...p, evs, ...et, sig, appels, contacte, nouveau, joint: appels.some((a) => JOINTS.has(a.resultat)) };
+}
+function tous() { return ((S.donnees && S.donnees.prospects) || []).map(enrichir); }
+function nomDe(cle) { const p = ((S.donnees && S.donnees.prospects) || []).find((x) => x.cle === cle); return p ? p.nom : cle; }
+function libelleEv(ev) {
+  if (ev.supprime) return "annulation";
+  if (ev.type === "appel") return (RES[ev.resultat] || {}).l || "appel";
+  return (TYPES[ev.type] || {}).l || ev.type;
+}
+function ouvert(p) { return !["client", "ferme", "sans_suite"].includes(p.etat); }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Petits rendus réutilisés
+// ---------------------------------------------------------------------------------------------------------------------
+function puceEtat(p) {
+  const e = ETATS[p.etat] || ETATS.autre;
+  const l = p.etat === "ferme" && p.fin ? p.fin : p.etat === "autre" ? p.statut_csv || "Autre" : e.l;
+  return `<span class="puce ${e.c}">${esc(l)}</span>`;
+}
+function puceDemo(p) {
+  const s = p.sig;
+  const b = [];
+  if (s.rep.length) b.push(`<span class="puce chaud" title="A répondu au mail">✉ a répondu</span>`);
+  if (s.test.length) b.push(`<span class="puce chaud" title="A envoyé une simulation">🔥 testée</span>`);
+  if (s.n.calcul) b.push(`<span class="puce chaud" title="A manipulé le simulateur">🧮 simulateur</span>`);
+  if (s.n.video) b.push(`<span class="puce tiede" title="A lancé la vidéo">▶ vidéo ${s.n.video > 1 ? "×" + s.n.video : ""}</span>`);
+  if (s.n.vue) b.push(`<span class="puce vert" title="A ouvert la démo">👀 ${s.n.vue}×</span>`);
+  if (!b.length) b.push(p.contacte ? (s.suivi ? `<span class="puce" title="Pas d'ouverture détectée depuis l'envoi">pas ouverte</span>` : `<span class="puce" title="Ancienne démo Pages : pas de suivi des visites (voir Cloudflare Web Analytics)">suivi n/d</span>`) : "");
+  return b.join(" ");
+}
+function libProchaine(p) {
+  const pr = p.prochaine;
+  if (!pr) return p.etat === "interesse" ? "à planifier" : "";
+  const quand = pr.date ? `${jourCourt(pr.date)}${pr.heure ? " " + pr.heure : ""}` : "date à fixer";
+  return `${ETAPE_L[pr.etape] || pr.etape} · ${quand}`;
+}
+function classeProchaine(p) {
+  const d = p.prochaine && p.prochaine.date;
+  if (!d) return "";
+  return d < auj() ? "chaud" : d === auj() ? "info" : "";
+}
+function tentatives(p) {
+  const n = Math.max(p.appels.length, (p.faits_md || []).filter((x) => x !== "cloture").length);
+  const clo = p.evs.some((e) => e.type === "mail_cloture") || (p.faits_md || []).includes("cloture");
+  const pts = [0, 1].map((i) => (i < n ? "<b>●</b>" : "○")).join("") + (n > 2 ? `<b>+${n - 2}</b>` : "");
+  return `<span class="tentatives" title="${n} appel(s)${clo ? ", mail de clôture envoyé" : ""}">${pts}${clo ? " ✉" : ""}</span>`;
+}
+function boutonsContact(p, compact = false) {
+  const b = [];
+  if (p.tel) b.push(`<a class="bouton ${compact ? "rond" : "plein"}" href="tel:${esc(telUri(p.tel))}" title="Appeler ${esc(p.tel)}" data-stop>📞${compact ? "" : " " + esc(p.tel)}</a>`);
+  return b.join("");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vue « Aujourd'hui »
+// ---------------------------------------------------------------------------------------------------------------------
+function carte(p, extra = "") {
+  const chaud = p.sig.chaleur >= 2 && p.nouveau;
+  const meta = [p.ville, p.gerant, p.tel && `${p.tel} (${p.tel_type})`].filter(Boolean).map(esc).join(" · ");
+  return `<div class="carte ${chaud ? "chaude" : ""}" data-fiche="${esc(p.cle)}">
+    <div><div class="nom">${p.n ? `<span class="num">${p.n}.</span> ` : ""}${esc(p.nom)} ${extra}</div><div class="meta">${meta}</div></div>
+    <div class="actions">${boutonsContact(p, true)}</div>
+    <div class="puces"><span class="puce ${classeProchaine(p)}">${esc(libProchaine(p) || ETATS[p.etat].l)}</span>${puceDemo(p)}</div>
+  </div>`;
+}
+function triAppels(a, b) {
+  return b.sig.chaleur - a.sig.chaleur
+    || (a.prochaine.heure || "99").localeCompare(b.prochaine.heure || "99")
+    || (a.tel_type === "mobile" ? 0 : 1) - (b.tel_type === "mobile" ? 0 : 1)
+    || (a.n || 999) - (b.n || 999);
+}
+
+function rendreJour() {
+  const P = tous();
+  const a = auj();
+  const actifs = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date);
+  const jour = actifs.filter((p) => p.prochaine.date === a).sort(triAppels);
+  const retard = actifs.filter((p) => p.prochaine.date < a).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
+  const avenir = actifs.filter((p) => p.prochaine.date > a && p.prochaine.date <= ajoutJours(a, 7)).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
+  const faits = P.filter((p) => p.evs.some((e) => ["appel", "mail_cloture", "rdv_fait"].includes(e.type) && (e.quand || "").startsWith(a)));
+  const listes = new Set([...jour, ...retard].map((p) => p.cle));
+  const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 1 && !listes.has(p.cle)
+    && (Date.now() - p.sig.derniere) < 4 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniere - x.sig.derniere);
+  const sansDate = P.filter((p) => p.contacte && ["interesse", "a_rappeler", "rdv"].includes(p.etat) && !(p.prochaine && p.prochaine.date));
+  const mails = P.filter((p) => (p.envoi || "").startsWith(a)).sort((x, y) => x.envoi.localeCompare(y.envoi));
+  const d = S.donnees;
+  const cal = (d.calendrier || []).find((c) => c.jour.includes(`${a.slice(8, 10)}/${a.slice(5, 7)}`));
+  const contactes = P.filter((p) => p.contacte);
+  const ouverts = contactes.filter((p) => p.sig.chaleur >= 1).length;
+  const clients = P.filter((p) => p.etat === "client").length;
+  const rdv = P.filter((p) => p.etat === "rdv").length;
+  const dateLongue = new Date().toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+  let h = `<div class="titre-page"><h1>${esc(dateLongue.charAt(0).toUpperCase() + dateLongue.slice(1))}</h1>${cal ? `<span class="doux">${inline(cal.quoi)}</span>` : ""}</div>`;
+  h += alertes();
+  h += `<div class="kpis">
+    <div class="kpi accent"><div class="v">${faits.length}/${jour.length + faits.filter((p) => !listes.has(p.cle)).length}</div><div class="l">actions faites aujourd'hui</div></div>
+    <div class="kpi"><div class="v">${retard.length}</div><div class="l">en retard</div></div>
+    <div class="kpi"><div class="v">${ouverts}/${contactes.length}</div><div class="l">démos ouvertes</div></div>
+    <div class="kpi"><div class="v">${rdv}</div><div class="l">RDV en cours</div></div>
+    <div class="kpi"><div class="v">${clients}</div><div class="l">client(s) · ${Math.max(0, 3 - clients)} place(s) pionnier</div></div>
+  </div>`;
+  if (chauds.length) h += `<section class="bloc"><h2>🔥 Activité récente : rappeler vite <span class="compte">${chauds.length}</span></h2><p class="doux petit">Réponse au mail ou démo testée = appel dans l'heure.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniere))}</span>`)).join("")}</div></section>`;
+  h += `<section class="bloc"><h2>📞 À faire aujourd'hui <span class="compte">${jour.length}</span></h2>`;
+  h += jour.length ? `<div class="cartes">${jour.map((p) => carte(p)).join("")}</div>` : `<p class="vide">Rien de prévu aujourd'hui${retard.length ? " (voir les retards ci-dessous)" : ""}.</p>`;
+  h += `<details class="sec" style="margin:12px 0 0;box-shadow:none"><summary>Créneaux qui marchent et règles</summary>${md(d.conseils_appel || "")}</details></section>`;
+  if (retard.length) h += `<section class="bloc"><h2>⏳ En retard <span class="compte">${retard.length}</span></h2><div class="cartes">${retard.map((p) => carte(p)).join("")}</div></section>`;
+  if (sansDate.length) h += `<section class="bloc"><h2>📌 Sans date de rappel <span class="compte">${sansDate.length}</span></h2><p class="doux petit">Intéressés ou à rappeler : fixe une date (fiche → Autre action → Planifier un rappel).</p><div class="cartes">${sansDate.map((p) => carte(p)).join("")}</div></section>`;
+  h += `<div class="grille">`;
+  h += `<section class="bloc"><h2>✅ Déjà fait aujourd'hui <span class="compte">${faits.length}</span></h2>${faits.length ? `<div class="cartes">${faits.map((p) => carte(p, `<span class="doux petit">· ${esc(libelleEv(p.evs.filter((e) => (e.quand || "").startsWith(a)).pop()))}</span>`)).join("")}</div>` : `<p class="vide">Rien encore.</p>`}</section>`;
+  h += `<section class="bloc"><h2>✉ Mails de prospection du jour <span class="compte">${mails.length}</span></h2>${mails.length ? `<ul class="chrono">${mails.map((p) => `<li data-fiche="${esc(p.cle)}"><span>✉</span><span>${esc(p.nom)} <span class="doux petit">${esc(p.ville)}</span></span><span class="q">${esc(p.envoi.slice(11, 16))}</span></li>`).join("")}</ul>` : `<p class="vide">Aucun mail programmé aujourd'hui.</p>`}</section>`;
+  h += `</div>`;
+  if (avenir.length) h += `<details class="sec"><summary>📅 7 prochains jours <span class="compte doux">${avenir.length}</span></summary><div class="contenu"><div class="cartes">${avenir.map((p) => carte(p)).join("")}</div></div></details>`;
+  return h;
+}
+
+function alertes() {
+  const d = S.donnees;
+  const out = [];
+  const au = d.automatisation || {};
+  const genere = new Date(d.genere);
+  const age = (Date.now() - genere) / 3600000;
+  if (age > 30) out.push(`<div class="alerte">Données des agents vieilles de ${Math.round(age)} h (dernière mise à jour : ${esc(quandCourt(genere))}). Les appels notés ici restent à jour.</div>`);
+  if (d.controle && d.controle.notes && d.controle.notes.length && (d.controle.quand || "").startsWith(auj())) {
+    out.push(`<div class="alerte ok"><b>Contrôle du ${esc(d.controle.par || "brief")} :</b> ${d.controle.notes.map(inline).join(" ")}</div>`);
+  }
+  if ((au.validations || []).length) out.push(`<div class="alerte">🎬 ${au.validations.length} vidéo(s) attendent ta validation (onglet Pilotage).</div>`);
+  if (au.zoho && au.zoho.feu && au.zoho.feu !== "VERT") out.push(`<div class="alerte rouge">Délivrabilité Zoho : feu ${esc(au.zoho.feu)} (rebonds ${esc(au.zoho.rebonds)}, alertes ${esc(au.zoho.alertes)}).</div>`);
+  if (au.pilotage && au.pilotage.actif === false) out.push(`<div class="alerte">Automatisation coupée (agent du matin OFF).</div>`);
+  if (au.stock && au.stock.jours < 2) out.push(`<div class="alerte">Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).</div>`);
+  return out.join("");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vue « Prospects »
+// ---------------------------------------------------------------------------------------------------------------------
+const FILTRES = [
+  { k: "contactes", l: "Contactés", f: (p) => p.contacte },
+  { k: "jour", l: "À appeler", f: (p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= auj() },
+  { k: "ouvert", l: "Ont ouvert la démo", f: (p) => p.sig.chaleur >= 1 },
+  { k: "chauds", l: "Intéressés / RDV", f: (p) => ["a_rappeler", "interesse", "rdv"].includes(p.etat) },
+  { k: "clients", l: "Clients", f: (p) => p.etat === "client" },
+  { k: "fermes", l: "Fermés / sans suite", f: (p) => ["ferme", "sans_suite"].includes(p.etat) },
+  { k: "avenir", l: "Pas encore contactés", f: (p) => !p.contacte },
+  { k: "tous", l: "Tous", f: () => true },
+];
+function rendreProspects() {
+  const P = tous();
+  const flt = FILTRES.find((f) => f.k === S.filtre) || FILTRES[0];
+  const q = S.recherche.trim().toLowerCase();
+  const vagues = [...new Set(P.map((p) => p.vague).filter(Boolean))].sort().reverse();
+  let L = P.filter(flt.f).filter((p) => !S.vague || p.vague === S.vague);
+  if (q) L = L.filter((p) => [p.nom, p.entreprise, p.ville, p.gerant, p.tel, p.email, p.prestations].join(" ").toLowerCase().includes(q));
+  const tri = {
+    action: (a, b) => (a.prochaine && a.prochaine.date || "9999").localeCompare(b.prochaine && b.prochaine.date || "9999") || b.sig.chaleur - a.sig.chaleur || (a.n || 999) - (b.n || 999),
+    n: (a, b) => (a.n || 999) - (b.n || 999),
+    chaleur: (a, b) => b.sig.chaleur - a.sig.chaleur || (b.sig.derniere || 0) - (a.sig.derniere || 0),
+    nom: (a, b) => a.nom.localeCompare(b.nom, "fr"),
+  }[S.tri];
+  L.sort(tri);
+  let h = `<div class="titre-page"><h1>Prospects</h1><span class="doux">${P.filter((p) => p.contacte).length} contactés · ${P.length} au total</span></div>`;
+  h += `<div class="filtres">${FILTRES.map((f) => `<button data-filtre="${f.k}" class="${f.k === S.filtre ? "actif" : ""}">${f.l}<span class="n">${P.filter(f.f).length}</span></button>`).join("")}</div>`;
+  h += `<div class="outils"><input type="search" id="recherche" placeholder="Rechercher (nom, ville, téléphone…)" value="${esc(S.recherche)}">
+    <select id="vague"><option value="">Toutes les vagues</option>${vagues.map((v) => `<option value="${v}" ${v === S.vague ? "selected" : ""}>Vague du ${jourCourt(v)} ${v.slice(8, 10)}/${v.slice(5, 7)}</option>`).join("")}</select>
+    <select id="tri">${[["action", "Tri : prochaine action"], ["n", "Tri : n°"], ["chaleur", "Tri : intérêt pour la démo"], ["nom", "Tri : nom"]].map(([k, l]) => `<option value="${k}" ${k === S.tri ? "selected" : ""}>${l}</option>`).join("")}</select></div>`;
+  if (!L.length) return h + `<p class="vide">Aucun prospect dans cette vue.</p>`;
+  h += `<table class="liste"><thead><tr><th>N°</th><th>Entreprise</th><th>Vague</th><th>Démo</th><th>Appels</th><th>État</th><th>Prochaine action</th></tr></thead><tbody>`;
+  for (const p of L) {
+    h += `<tr data-fiche="${esc(p.cle)}">
+      <td class="c-n num">${p.n || ""}</td>
+      <td class="c-nom"><b>${esc(p.nom)}</b><div class="doux petit">${esc([p.ville, p.tel].filter(Boolean).join(" · "))}</div></td>
+      <td class="c-vague doux petit">${p.vague ? esc(jourCourt(p.vague)) : esc(p.priorite ? "Prio " + p.priorite : "")}</td>
+      <td class="c-demo">${puceDemo(p)}</td>
+      <td class="c-appels">${p.contacte ? tentatives(p) : ""}</td>
+      <td class="c-etat">${puceEtat(p)}</td>
+      <td class="c-action"><span class="puce ${classeProchaine(p)}">${esc(libProchaine(p) || "—")}</span></td>
+    </tr>`;
+  }
+  return h + `</tbody></table>`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fiche prospect (volet)
+// ---------------------------------------------------------------------------------------------------------------------
+function persoScript(p) {
+  if (!p) return (t) => t;
+  const prochainJour = (() => {
+    const d = (p.plan && [p.plan.appel2, p.plan.cloture].find((x) => x && x > auj())) || prochainOuvre(auj());
+    return JOURS_LONG[new Date(d + "T12:00").getDay()];
+  })();
+  return (t) => String(t)
+    .replace(/Bonjour \[Prénom\]/g, p.gerant ? `Bonjour ${p.gerant}` : "Bonjour")
+    .replace(/\[Prénom \/ au responsable\]/g, p.gerant || "au responsable")
+    .replace(/\[Prénom\]/g, p.gerant || "Madame, Monsieur")
+    .replace(/\[Entreprise\]/g, p.nom)
+    .replace(/\[lien \/apercu(\.html)?\]/g, p.apercu || "[lien de la démo]")
+    .replace(/\[jour\] vers \[heure\]/g, `${prochainJour} vers ${p.tel_type === "mobile" ? "8 h" : "9 h"}`)
+    .replace(/\[jour\]/g, prochainJour);
+}
+function texteSection(motif) {
+  const s = ((S.donnees && S.donnees.script) || []).find((x) => motif.test(x.titre));
+  return s ? s.md : "";
+}
+function texteSms(p) {
+  const m = texteSection(/SMS/i);
+  const bq = m.split("\n").filter((l) => l.startsWith(">")).map((l) => l.replace(/^>\s?/, "")).join(" ").replace(/^«\s*|\s*»$/g, "");
+  return persoScript(p)(bq);
+}
+function texteCloture(p) {
+  const m = /```[a-z]*\n([\s\S]*?)```/.exec(texteSection(/clôture/i));
+  return m ? persoScript(p)(m[1].trim()) : "";
+}
+
+function chronologie(p) {
+  const items = [];
+  for (const e of p.evs) {
+    const ic = e.type === "appel" ? (RES[e.resultat] && RES[e.resultat].g === "oui" ? "🟢" : RES[e.resultat] && RES[e.resultat].g === "fin" ? "⛔" : "📞") : (TYPES[e.type] || {}).ic || "•";
+    const det = [e.rappel ? `${e.type === "appel" && e.resultat === "rdv" ? "RDV" : "Rappel"} : ${quandCourt(e.rappel.length > 10 ? e.rappel : e.rappel + "T00:00").replace(/ 00:00$/, "")}` : "", e.sms ? "SMS envoyé" : "", e.texte || ""].filter(Boolean).join("\n");
+    items.push({ d: new Date(e.quand), h: `<li><span>${ic}</span><span><b>${esc(libelleEv(e))}</b> <span class="doux petit">(${esc(e.par || "")})</span>${det ? `<div class="note">${esc(det)}</div>` : ""}</span><span class="q">${esc(quandCourt(e.quand))}<br><button class="suppr" data-suppr="${esc(e.id)}" title="Annuler cette saisie">annuler</button></span></li>` });
+  }
+  if (p.envoi) items.push({ d: new Date(p.envoi), h: `<li><span>✉️</span><span>Mail de prospection avec la démo${p.video_envoyee ? ` · ${lien(p.video_envoyee, "lien envoyé")}` : ""}</span><span class="q">${esc(quandCourt(p.envoi))}</span></li>` });
+  for (const r of p.sig.rep) items.push({ d: new Date(r.quand), h: `<li><span>🔥</span><span><b>A répondu</b> : « ${esc(r.objet)} »<div class="note">${esc(r.extrait || "")}</div></span><span class="q">${esc(quandCourt(r.quand))}</span></li>` });
+  for (const t of p.sig.test) items.push({ d: new Date(t.quand), h: `<li><span>🔥</span><span><b>A testé la démo</b> (simulation envoyée)</span><span class="q">${esc(quandCourt(t.quand))}</span></li>` });
+  const lib = { vue: "A ouvert la démo", video: "A lancé la vidéo", calcul: "A manipulé le simulateur" };
+  for (const v of p.sig.vis) items.push({ d: v.d, h: `<li><span>${v.e === "vue" ? "👀" : v.e === "video" ? "▶️" : "🧮"}</span><span>${lib[v.e] || v.e} <span class="doux petit">(${esc([v.appareil, v.ville].filter(Boolean).join(", "))})</span></span><span class="q">${esc(quandCourt(v.d))}</span></li>` });
+  items.sort((a, b) => b.d - a.d);
+  return items.length ? `<ul class="chrono">${items.map((x) => x.h).join("")}</ul>` : `<p class="vide">Rien pour l'instant.</p>`;
+}
+
+function formAppel(p) {
+  const defaut = prochainOuvre(auj());
+  return `<form id="f-appel" data-cle="${esc(p.cle)}">
+    <div class="choix">${RESULTATS.map((r) => `<label class="g-${r.g}"><input type="radio" name="resultat" value="${r.k}" required> ${esc(r.l)}</label>`).join("")}</div>
+    <div class="ligne-champs" id="f-appel-date" hidden>
+      <label class="champ"><span id="f-appel-date-l">Rappeler le</span><input type="date" name="date" value="${defaut}"></label>
+      <label class="champ">Heure<input type="time" name="heure" value="${p.tel_type === "mobile" ? "08:00" : "09:00"}"></label>
+    </div>
+    ${p.tel_type === "mobile" ? `<div class="case" id="f-appel-sms" hidden><label><input type="checkbox" name="sms"> SMS du §2.5 bis envoyé</label><span class="petit">· ${lienSms(p, "ouvrir le SMS prérempli")}</span></div>` : ""}
+    <label class="champ">Note (ce qu'il a dit, ses mots exacts, le prénom du standard…)<textarea name="texte" placeholder="Ex. : rappeler après 17 h, c'est sa femme qui gère les devis"></textarea></label>
+    <div class="raccourcis" id="f-appel-obj" hidden>${OBJECTIONS.map((o) => `<button type="button" data-ajout="${esc(o)}">${esc(o)}</button>`).join("")}</div>
+    <div class="barre-actions"><button class="bouton plein" type="submit">Enregistrer l'appel</button></div>
+  </form>`;
+}
+function lienSms(p, txt) {
+  return `<a href="sms:${esc(telUri(p.tel))}?&body=${encodeURIComponent(texteSms(p))}" data-stop>${esc(txt)}</a>`;
+}
+function formAutre(p) {
+  return `<form id="f-autre" data-cle="${esc(p.cle)}">
+    <div class="ligne-champs">
+      <label class="champ">Action<select name="type">${AUTRES.map((a) => `<option value="${a.k}">${a.ic} ${esc(a.l)}</option>`).join("")}</select></label>
+    </div>
+    <div class="ligne-champs" id="f-autre-date" hidden>
+      <label class="champ">Date<input type="date" name="date" value="${prochainOuvre(auj())}"></label>
+      <label class="champ">Heure (facultatif)<input type="time" name="heure"></label>
+    </div>
+    <label class="champ">Note<textarea name="texte"></textarea></label>
+    <div class="barre-actions"><button class="bouton" type="submit">Enregistrer</button></div>
+  </form>`;
+}
+
+function ouvrirFiche(cle, garderScroll = false) {
+  const p = tous().find((x) => x.cle === cle);
+  if (!p) return;
+  S.ouvert = cle;
+  S.saisie = false;
+  const v = $("#volet");
+  const boite = $(".volet-boite", v);
+  const y = garderScroll ? boite.scrollTop : 0;
+  const google = p.note_google ? `${p.note_google.replace(".", ",")}/5${p.avis_google ? ` (${p.avis_google} avis)` : ""}` : "";
+  const contacts = [
+    p.tel ? `<a class="bouton plein" href="tel:${esc(telUri(p.tel))}">📞 ${esc(p.tel)}</a>` : "",
+    p.tel && p.tel_type === "mobile" ? `<a class="bouton" href="sms:${esc(telUri(p.tel))}?&body=${encodeURIComponent(texteSms(p))}">💬 SMS</a>` : "",
+    p.apercu ? `<a class="bouton" href="${esc(avecMoi(p.apercu))}" target="_blank" rel="noopener noreferrer">▶ Démo</a>` : "",
+    p.site ? `<a class="bouton" href="${esc(p.site)}" target="_blank" rel="noopener noreferrer">🌐 Site</a>` : "",
+    p.email ? `<a class="bouton" href="mailto:${esc(p.email)}">✉ Mail</a>` : "",
+    `<button class="bouton" data-script="${esc(p.cle)}">✆ Script</button>`,
+  ].join("");
+  const clo = texteCloture(p);
+  const h = `<div class="volet-tete">
+      <div><h2 id="volet-titre">${p.n ? `<span class="num">${p.n}.</span> ` : ""}${esc(p.nom)}</h2>
+      <div class="doux petit">${esc([p.ville, p.gerant ? "gérant : " + p.gerant : "gérant à confirmer", p.tel_type].filter(Boolean).join(" · "))}</div></div>
+      <button class="bouton rond fermer" data-fermer aria-label="Fermer">✕</button>
+    </div>
+    <div class="volet-corps">
+      <div class="puces">${puceEtat(p)}${p.prochaine ? `<span class="puce ${classeProchaine(p)}">${esc(libProchaine(p))}</span>` : ""}${puceDemo(p)}${p.priorite ? `<span class="puce">Prio ${esc(p.priorite)}</span>` : ""}${google ? `<span class="puce">★ ${esc(google)}</span>` : ""}</div>
+      <div class="contact">${contacts}</div>
+      ${p.contacte ? `<section class="bloc" style="margin-top:12px"><h2>Noter un appel</h2>${formAppel(p)}</section>` : `<div class="alerte" style="margin-top:12px">Pas encore contacté : ${esc(p.statut_csv || "")}</div>`}
+      ${p.fiche_md ? `<section class="bloc"><h2>Fiche d'appel</h2>${md(p.fiche_md)}${p.notes_md ? `<p><b>Notes (§4) :</b> ${inline(p.notes_md)}</p>` : ""}</section>` : ""}
+      <section class="bloc"><h2>Historique et signaux</h2>${chronologie(p)}</section>
+      ${p.contacte ? `<details class="sec"><summary>Autre action (SMS, clôture, rappel, RDV fait, signé, note)</summary><div class="contenu">${formAutre(p)}</div></details>` : ""}
+      ${clo && p.contacte ? `<details class="sec"><summary>Mail de clôture prêt à copier</summary><div class="contenu md"><div class="copiable"><pre>${esc(clo)}</pre>${boutonCopier(clo)}</div><p class="doux petit">À envoyer depuis Zoho, dans le fil du premier mail (objet « Re: … »), puis Autre action → Mail de clôture envoyé.</p></div></details>` : ""}
+      <details class="sec"><summary>Coordonnées et infos</summary><div class="contenu"><dl class="infos">
+        <dt>Entreprise</dt><dd>${esc(p.entreprise)}</dd>
+        <dt>E-mail</dt><dd>${esc(p.email)}</dd>
+        <dt>Site</dt><dd>${p.site ? lien(p.site, esc(p.site)) : ""}</dd>
+        <dt>Prestations</dt><dd>${esc(p.prestations)}</dd>
+        <dt>Démo</dt><dd>${p.apercu ? lien(p.apercu, esc(p.apercu)) : "—"}</dd>
+        <dt>Statut CSV</dt><dd>${esc(p.statut_csv)}</dd>
+        <dt>Plan</dt><dd>${ETAPES.map((e) => (p.plan || {})[e] ? `${ETAPE_L[e]} ${jourCourt(p.plan[e])}` : "").filter(Boolean).join(" · ") || "—"}</dd>
+        <dt>Source</dt><dd>${esc(p.source || "liste jour 1")}</dd>
+      </dl></div></details>
+    </div>`;
+  $("#volet-contenu").innerHTML = h;
+  v.hidden = false;
+  document.body.style.overflow = "hidden";
+  boite.scrollTop = y;
+  if (!garderScroll && location.hash !== `#p=${encodeURIComponent(cle)}`) history.pushState({ fiche: cle }, "", `#p=${encodeURIComponent(cle)}`);
+}
+function fermerFiche(depuisHistorique = false) {
+  S.ouvert = null;
+  S.saisie = false;
+  $("#volet").hidden = true;
+  document.body.style.overflow = "";
+  if (!depuisHistorique && location.hash.startsWith("#p=")) history.back();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vue « Script »
+// ---------------------------------------------------------------------------------------------------------------------
+function rendreScript() {
+  const P = tous().filter((p) => p.contacte && ouvert(p)).sort((a, b) => (a.n || 999) - (b.n || 999));
+  const p = P.find((x) => x.cle === S.scriptPour) || tous().find((x) => x.cle === S.scriptPour);
+  const perso = persoScript(p);
+  let h = `<div class="titre-page"><h1>Script d'appel</h1></div>
+    <div class="outils"><select id="script-pour"><option value="">Script générique</option>${P.map((x) => `<option value="${esc(x.cle)}" ${x.cle === S.scriptPour ? "selected" : ""}>${x.n}. ${esc(x.nom)}</option>`).join("")}</select>
+    ${p ? `<button class="bouton" data-fiche="${esc(p.cle)}">Ouvrir sa fiche</button>${p.tel ? `<a class="bouton plein" href="tel:${esc(telUri(p.tel))}">📞 ${esc(p.tel)}</a>` : ""}` : ""}</div>`;
+  if (p && p.fiche_md) {
+    const acc = /\*\*Accroche :\*\*\s*(.*)/.exec(p.fiche_md);
+    const inf = /\*\*Infos pour improviser :\*\*\s*(.*)/.exec(p.fiche_md);
+    h += `<section class="bloc"><h2>Pour ${esc(p.nom)}</h2>${acc ? `<p><b>Accroche :</b> ${inline(acc[1])}</p>` : ""}${inf ? `<p><b>Infos :</b> ${inline(inf[1])}</p>` : ""}${puceDemo(p)}</section>`;
+  }
+  const secs = (S.donnees && S.donnees.script) || [];
+  secs.forEach((s, i) => {
+    const ouvre = i < 3 || /Objections/i.test(s.titre);
+    h += `<details class="sec" ${ouvre ? "open" : ""}><summary>${inline(s.titre)}</summary>${md(s.md, perso)}</details>`;
+  });
+  return h;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vue « Pilotage »
+// ---------------------------------------------------------------------------------------------------------------------
+function rendrePilotage() {
+  const d = S.donnees;
+  const au = d.automatisation || {};
+  const P = tous();
+  const envoyes = P.filter((p) => p.contacte);
+  const etages = [
+    ["Mails envoyés", envoyes.length],
+    ["Démo ouverte", envoyes.filter((p) => p.sig.chaleur >= 1).length],
+    ["Appelés", envoyes.filter((p) => p.appels.length).length],
+    ["Joints", envoyes.filter((p) => p.joint).length],
+    ["Intéressés", envoyes.filter((p) => ["interesse", "rdv", "client"].includes(p.etat) || p.evs.some((e) => ["interesse", "rdv"].includes(e.resultat) || e.type === "rdv_fait")).length],
+    ["RDV", envoyes.filter((p) => p.evs.some((e) => e.resultat === "rdv" || e.type === "rdv_fait")).length],
+    ["Clients", envoyes.filter((p) => p.etat === "client").length],
+  ];
+  const max = Math.max(1, etages[0][1]);
+  const pil = au.pilotage || {};
+  let h = `<div class="titre-page"><h1>Pilotage</h1><span class="doux">données des agents : ${esc(quandCourt(d.genere))} (${esc(d.par || "?")})</span></div>`;
+  h += alertes();
+  h += `<div class="grille">`;
+  h += `<section class="bloc"><h2>Entonnoir</h2><div class="entonnoir">${etages.map(([l, n]) => `<div class="etage"><span>${l}</span><span class="barre"><span style="width:${Math.round((100 * n) / max)}%"></span></span><span class="n">${n}</span></div>`).join("")}</div>
+    <p class="doux petit">Repère : sur 15 appels, 6 à 9 joints, 2 à 4 qui veulent voir la démo, 0 à 1 client. Offre pionnier : ${Math.max(0, 3 - etages[6][1])} place(s) restante(s) sur 3.</p></section>`;
+  h += `<section class="bloc"><h2>Agent du matin</h2>
+    <div class="barre-actions" style="margin-bottom:10px">
+      <button class="bouton ${pil.actif ? "plein" : ""}" data-pilote="actif">${pil.actif ? "● Automatisation ON" : "○ Automatisation OFF"}</button>
+      <button class="bouton ${pil.envoi_mails ? "plein" : ""}" data-pilote="envoi_mails">${pil.envoi_mails ? "● Envoi des mails ON" : "○ Envoi des mails OFF"}</button>
+    </div>
+    <dl class="infos"><dt>Mails / jour</dt><dd>${esc(pil.mails_par_jour)} (${esc(pil.envoi_debut)}–${esc(pil.envoi_fin)})</dd>
+    <dt>Jours off</dt><dd>${esc((pil.jours_off || []).join(", ") || "aucun")}</dd>
+    <dt>Stock</dt><dd>${esc(au.stock ? `${au.stock.total} « À contacter » (${Object.entries(au.stock.par_priorite || {}).map(([k, v]) => `${k} ${v}`).join(", ") || "—"}) · ~${au.stock.jours} j · cible ${pil.stock_cible}` : "?")}</dd>
+    <dt>Démos prêtes</dt><dd>${esc(au.pretes ?? "?")} en attente d'envoi</dd>
+    <dt>Délivrabilité</dt><dd>${au.zoho && !au.zoho.erreur ? esc(`feu ${au.zoho.feu} · ${au.zoho.mails_14j} mails (14 j) · rebonds ${au.zoho.rebonds} (${au.zoho.taux_rebond_pct} %) · alertes ${au.zoho.alertes}`) : `<span class="doux">non lue (${esc((au.zoho || {}).erreur || "?")})</span>`}</dd>
+    <dt>Exclusivités</dt><dd>${esc((au.exclusivites || []).map((x) => x.client || x.nom || JSON.stringify(x)).join(", ") || "aucune")}</dd></dl>
+    <p class="petit"><a href="https://github.com/${CONFIG.depot}/edit/${CONFIG.branche}/${CONFIG.pilotage}" target="_blank" rel="noopener">Modifier pilotage.toml</a> · <a href="https://claude.ai/code/routines" target="_blank" rel="noopener">Tâches planifiées</a></p></section>`;
+  h += `</div>`;
+  if ((au.validations || []).length) h += `<section class="bloc"><h2>🎬 Vidéos à valider</h2><ul class="chrono">${au.validations.map((v) => `<li><span>🎬</span><span>${esc(v.entreprise)} · ${v.etat === "en_attente" ? "réponds « ok » au mail [Validation vidéo] ou donne tes consignes" : "consignes reçues, refaite au prochain 4 h"}</span><span class="q">${lien(v.lien, "voir")}</span></li>`).join("")}</ul></section>`;
+  h += `<section class="bloc"><h2>Comptes rendus des agents</h2>${(au.journaux || []).map((j, i) => `<details class="sec" ${i === 0 ? "open" : ""}><summary>${esc(jourCourt(j.date))} ${esc(j.date.slice(8, 10) + "/" + j.date.slice(5, 7))} · ${j.type === "reappro" ? "réappro du dimanche" : `agent de 4 h${j.decision ? " : " + esc(j.decision) : ""}`}</summary>${md(j.md)}</details>`).join("") || `<p class="vide">Aucun journal.</p>`}</section>`;
+  h += `<details class="sec"><summary>Calendrier des vagues</summary><div class="contenu md"><table><thead><tr><th>Jour</th><th>Quoi</th><th>Qui</th></tr></thead><tbody>${(d.calendrier || []).map((c) => `<tr><td>${inline(c.jour)}</td><td>${inline(c.quoi)}</td><td>${inline(c.qui)}</td></tr>`).join("")}</tbody></table></div></details>`;
+  h += `<details class="sec"><summary>Suppression des démos non converties (J+45)</summary><div class="contenu md"><table><thead><tr><th>Vague</th><th>Envoi</th><th>Clôture</th><th>À supprimer à partir du</th></tr></thead><tbody>${(d.suppression || []).map((c) => `<tr><td>${inline(c.vague)}</td><td>${inline(c.envoi)}</td><td>${inline(c.cloture)}</td><td>${inline(c.supprimer)}</td></tr>`).join("")}</tbody></table><p class="doux petit">Garder les démos des prospects qui ont répondu, pris RDV ou signé.</p></div></details>`;
+  h += `<section class="bloc"><h2>Cet appareil</h2>
+    <p class="petit">Appareil : <b>${esc(appareil())}</b> · visites en direct : ${S.visites ? "OK" : `<span class="doux">indisponibles (${esc(S.erreurVisites || "?")}), celles des agents sont affichées</span>`} · ${attente().length} saisie(s) en attente d'envoi.</p>
+    <div class="barre-actions"><button class="bouton" data-action="qr">📱 Connecter mon téléphone</button><button class="bouton" data-action="renommer">Renommer cet appareil</button><button class="bouton danger" data-action="oublier">Déconnecter cet appareil</button></div>
+    <div id="qr-zone" hidden></div></section>`;
+  return h;
+}
+
+function appliquerPilotage(toml) {
+  const au = (S.donnees.automatisation ||= {});
+  const pil = (au.pilotage ||= {});
+  const val = (k) => { const m = new RegExp(`^${k}\\s*=\\s*(.+?)\\s*(#.*)?$`, "m").exec(toml); return m ? m[1] : null; };
+  for (const k of ["actif", "envoi_mails"]) { const v = val(k); if (v === "true" || v === "false") pil[k] = v === "true"; }
+  const n = val("mails_par_jour");
+  if (n && /^\d+$/.test(n)) pil.mails_par_jour = +n;
+  const off = val("jours_off");
+  if (off) pil.jours_off = [...off.matchAll(/"(\d{4}-\d{2}-\d{2})"/g)].map((x) => x[1]);
+}
+
+async function basculerPilotage(cle) {
+  const pil = (S.donnees.automatisation || {}).pilotage || {};
+  const nv = !pil[cle];
+  const lib = cle === "actif" ? "l'automatisation (agent du matin)" : "l'envoi des mails par l'agent";
+  if (!confirm(`${nv ? "Rallumer" : "Couper"} ${lib} ? Pris en compte au prochain réveil de 4 h.`)) return;
+  try {
+    etatSync("attente", "Écriture…");
+    const { texte, sha } = await lireFichier(CONFIG.pilotage);
+    const re = new RegExp(`^${cle}\\s*=\\s*(true|false)`, "m");
+    if (!texte || !re.test(texte)) throw new Error(`ligne « ${cle} = … » introuvable`);
+    const r = await ecrireFichier(CONFIG.pilotage, texte.replace(re, `${cle} = ${nv}`), sha, `pilotage (tableau, ${appareil()}) : ${cle} = ${nv}`);
+    if (r.conflit) throw new Error("fichier modifié entre-temps, réessaie");
+    pil[cle] = nv;
+    ecrireLS(LS.donnees, S.donnees);
+    toast(`${cle === "actif" ? "Automatisation" : "Envoi des mails"} : ${nv ? "ON" : "OFF"} ✓`);
+    etatSync("ok", "À jour");
+    rendre();
+  } catch (e) {
+    if (e instanceof ErreurAcces) return rendreAcces("Jeton refusé par GitHub.");
+    etatSync("erreur", "Erreur");
+    toast(`Impossible : ${e.message || e}`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Accès (jeton) et appairage du téléphone
+// ---------------------------------------------------------------------------------------------------------------------
+function rendreAcces(message = "") {
+  const lienJeton = "https://github.com/settings/personal-access-tokens/new?name=Tableau%2004&description=Tableau%20de%20bord%20projet%2004%20(PC%20et%20t%C3%A9l%C3%A9phone)&target_name=Pierre38610&expires_in=365&contents=write";
+  $("#onglets").hidden = true;
+  $("#app").innerHTML = `<div class="acces bloc">
+    <h2>🔒 Appareil non autorisé</h2>
+    ${message ? `<div class="alerte rouge" style="margin-top:10px">${esc(message)}</div>` : ""}
+    <p>Ce tableau lit et écrit le dépôt privé <b>${esc(CONFIG.depot)}</b>. Il ne contient aucune donnée : il faut un jeton GitHub, enregistré une seule fois sur chaque appareil (PC, téléphone).</p>
+    <ol>
+      <li><a href="${lienJeton}" target="_blank" rel="noopener">Créer le jeton sur GitHub</a> (une seule fois) :
+        <b>Repository access</b> → <i>Only select repositories</i> → <b>paysagistes-automatisation</b> ;
+        <b>Permissions</b> → <i>Contents</i> : <b>Read and write</b> ; expiration 1 an. Puis <i>Generate token</i> et copie-le.</li>
+      <li>Colle-le ici :</li>
+    </ol>
+    <form id="f-jeton" class="ligne-champs"><input class="champ" type="password" name="jeton" placeholder="github_pat_…" autocomplete="off" required style="flex:3 1 260px;padding:10px;border:1px solid var(--ligne);border-radius:9px;background:var(--surface)"><button class="bouton plein" type="submit">Autoriser cet appareil</button></form>
+    <p class="doux petit">Téléphone : sur le PC déjà autorisé, onglet <b>Pilotage → Connecter mon téléphone</b>, puis scanne le QR code avec l'appareil photo.
+    Sur iPhone, si tu ajoutes le site à l'écran d'accueil, fais-le avant, puis colle le jeton dans l'appli de l'écran d'accueil (elle a sa propre mémoire).</p>
+  </div>`;
+}
+async function validerJeton(j) {
+  const r = await fetch(`https://api.github.com/repos/${CONFIG.depot}`, { headers: { Authorization: `Bearer ${j}`, Accept: "application/vnd.github+json" }, cache: "no-store" });
+  if (!r.ok) return false;
+  const x = await r.json();
+  return x.full_name === CONFIG.depot && (!x.permissions || x.permissions.push !== false);
+}
+async function enregistrerJeton(j) {
+  j = j.trim();
+  if (!(await validerJeton(j))) { toast("Jeton refusé : vérifie le dépôt choisi et la permission Contents (Read and write)", 5000); return false; }
+  S.jeton = j;
+  localStorage.setItem(LS.jeton, j);
+  $("#onglets").hidden = false;
+  toast("Appareil autorisé ✓");
+  $("#app").innerHTML = `<p class="vide">Chargement…</p>`;
+  await synchroniser();
+  return true;
+}
+function afficherQr() {
+  const z = $("#qr-zone");
+  if (!z) return;
+  if (!z.hidden) { z.hidden = true; z.innerHTML = ""; return; }
+  const url = `${location.origin}${location.pathname}#jeton=${encodeURIComponent(S.jeton)}`;
+  const qr = qrcode(0, "L");
+  qr.addData(url);
+  qr.make();
+  z.innerHTML = `<div class="alerte" style="margin-top:12px">Scanne avec l'appareil photo du téléphone. <b>Ce QR contient ton jeton : ne le montre à personne.</b> Il disparaît dans 60 s.</div><div class="qr"><img alt="QR code d'appairage" src="${qr.createDataURL(6, 3)}"></div>`;
+  z.hidden = false;
+  clearTimeout(afficherQr.t);
+  afficherQr.t = setTimeout(() => { z.hidden = true; z.innerHTML = ""; }, 60000);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Rendu général et événements
+// ---------------------------------------------------------------------------------------------------------------------
+function rendre() {
+  if (!S.jeton) return rendreAcces();
+  COPIES.length = 0;
+  document.querySelectorAll("#onglets button").forEach((b) => b.classList.toggle("actif", b.dataset.vue === S.vue));
+  if (!S.donnees) { $("#app").innerHTML = `<p class="vide">${S.enCours ? "Chargement des données…" : "Pas encore de données (suivi/donnees.json absent du dépôt : lance « python automation/daily.py tableau » puis publie)."}</p>`; return; }
+  const P = tous();
+  const n = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= auj()).length;
+  const b = $('#onglets button[data-vue="jour"]');
+  let badge = $(".badge", b);
+  if (n) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = n; } else if (badge) badge.remove();
+  const focus = document.activeElement && document.activeElement.id === "recherche";
+  const html = { jour: rendreJour, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
+  $("#app").innerHTML = html;
+  if (focus) { const r = $("#recherche"); r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
+  if (S.ouvert && !$("#volet").hidden && !S.saisie) ouvrirFiche(S.ouvert, true);
+}
+
+document.addEventListener("click", async (ev) => {
+  const t = ev.target;
+  const stop = t.closest("[data-stop], a[href]");
+  const c = t.closest("[data-copier]");
+  if (c) {
+    ev.preventDefault();
+    try { await navigator.clipboard.writeText(COPIES[+c.dataset.copier]); toast("Copié ✓"); } catch { toast("Copie impossible"); }
+    return;
+  }
+  if (t.closest("[data-fermer]")) return fermerFiche();
+  const vue = t.closest("[data-vue]");
+  if (vue) { S.vue = vue.dataset.vue; window.scrollTo(0, 0); return rendre(); }
+  const flt = t.closest("[data-filtre]");
+  if (flt) { S.filtre = flt.dataset.filtre; return rendre(); }
+  const scr = t.closest("[data-script]");
+  if (scr) { S.scriptPour = scr.dataset.script; S.vue = "script"; fermerFiche(); window.scrollTo(0, 0); return rendre(); }
+  const sup = t.closest("[data-suppr]");
+  if (sup) {
+    if (!confirm("Annuler cette saisie ?")) return;
+    return enregistrerSuppression(S.ouvert, sup.dataset.suppr);
+  }
+  const aj = t.closest("[data-ajout]");
+  if (aj) { const ta = $('#f-appel textarea[name="texte"]'); ta.value = (ta.value ? ta.value.replace(/\s*$/, " · ") : "") + aj.dataset.ajout; return; }
+  const pil = t.closest("[data-pilote]");
+  if (pil) return basculerPilotage(pil.dataset.pilote);
+  const act = t.closest("[data-action]");
+  if (act) {
+    if (act.dataset.action === "qr") return afficherQr();
+    if (act.dataset.action === "renommer") { const n = prompt("Nom de cet appareil (affiché dans l'historique) :", appareil()); if (n) { localStorage.setItem(LS.appareil, n.trim()); rendre(); } return; }
+    if (act.dataset.action === "oublier") {
+      if (!confirm("Retirer le jeton et les données de cet appareil ?")) return;
+      if (attente().length && !confirm(`${attente().length} saisie(s) pas encore envoyée(s) seront perdues. Continuer ?`)) return;
+      Object.values(LS).forEach((k) => localStorage.removeItem(k));
+      location.reload();
+    }
+    return;
+  }
+  if (stop) return;
+  const f = t.closest("[data-fiche]");
+  if (f) return ouvrirFiche(f.dataset.fiche);
+});
+$("#sync").addEventListener("click", () => synchroniser());
+
+async function enregistrerSuppression(cle, id) {
+  const f = attente();
+  f.push({ cle, ev: { id, supprime: true } });
+  ecrireLS(LS.attente, f);
+  S.journal = fusion(S.journal, journalAttente());
+  rendre();
+  await synchroniser(true);
+  toast("Saisie annulée");
+}
+
+document.addEventListener("change", (ev) => {
+  const t = ev.target;
+  if (t.closest("#volet form")) S.saisie = true;
+  if (t.id === "vague") { S.vague = t.value; return rendre(); }
+  if (t.id === "tri") { S.tri = t.value; return rendre(); }
+  if (t.id === "script-pour") { S.scriptPour = t.value; return rendre(); }
+  if (t.name === "resultat") {
+    const r = RES[t.value];
+    $("#f-appel-date").hidden = !r.date;
+    $("#f-appel-date-l").textContent = t.value === "rdv" ? "RDV le" : "Rappeler le";
+    $('#f-appel input[name="date"]').required = r.date === "obligatoire";
+    $("#f-appel-obj").hidden = r.g !== "fin";
+    const sms = $("#f-appel-sms");
+    if (sms) sms.hidden = r.g !== "non";
+  }
+  if (t.closest("#f-autre") && t.name === "type") {
+    const a = TYPES[t.value];
+    $("#f-autre-date").hidden = !a.date;
+    $('#f-autre input[name="date"]').required = a.date === "obligatoire";
+  }
+});
+document.addEventListener("input", (ev) => {
+  if (ev.target.id === "recherche") { S.recherche = ev.target.value; rendre(); }
+  if (ev.target.closest("#volet form")) S.saisie = true;
+});
+document.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const fd = new FormData(f);
+  if (f.id === "f-jeton") return enregistrerJeton(fd.get("jeton") || "");
+  const cle = f.dataset.cle;
+  const quand = (d, h) => (d ? (h ? `${d}T${h}` : d) : null);
+  if (f.id === "f-appel") {
+    const r = RES[fd.get("resultat")];
+    if (!r) return toast("Choisis le résultat de l'appel");
+    const ev2 = { type: "appel", resultat: r.k };
+    const rap = r.date ? quand(fd.get("date"), fd.get("heure")) : null;
+    if (rap) ev2.rappel = rap;
+    if (fd.get("sms") && r.g === "non") ev2.sms = true;
+    if ((fd.get("texte") || "").trim()) ev2.texte = fd.get("texte").trim();
+    if (r.k === "ne_plus_contacter") toast("Pense aussi au CSV : Statut = « Ne plus contacter »", 4000);
+    return enregistrer(cle, ev2);
+  }
+  if (f.id === "f-autre") {
+    const a = TYPES[fd.get("type")];
+    const ev2 = { type: a.k };
+    const rap = a.date ? quand(fd.get("date"), fd.get("heure")) : null;
+    if (rap) ev2.rappel = rap;
+    if ((fd.get("texte") || "").trim()) ev2.texte = fd.get("texte").trim();
+    if (a.k === "note" && !ev2.texte) return toast("Écris la note");
+    return enregistrer(cle, ev2);
+  }
+});
+window.addEventListener("popstate", () => { if (!location.hash.startsWith("#p=") && S.ouvert) fermerFiche(true); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.ouvert) fermerFiche(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && (!S.sync.quand || Date.now() - S.sync.quand > 60000)) synchroniser(true);
+});
+window.addEventListener("online", () => synchroniser(true));
+setInterval(() => { if (document.visibilityState === "visible") synchroniser(true); }, CONFIG.rafraichir);
+
+// Démarrage
+(async function demarrer() {
+  const m = /#jeton=([^&]+)/.exec(location.hash);
+  if (m) {
+    history.replaceState(null, "", location.pathname);
+    await enregistrerJeton(decodeURIComponent(m[1]));
+    return;
+  }
+  if (!S.jeton) return rendreAcces();
+  if (location.hash.startsWith("#p=")) history.replaceState(null, "", location.pathname);
+  etatSync("attente", "Chargement…");
+  rendre();
+  await synchroniser();
+})();

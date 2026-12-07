@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https://api.github.com https://suivi-tableau.pierrecassagnettes.workers.dev; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#1f5130">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Tableau 04">
+<title>Tableau 04</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="haut">
+  <div class="haut-in">
+    <div class="marque"><span class="logo" aria-hidden="true"></span><span>Tableau 04</span></div>
+    <nav class="onglets" id="onglets" aria-label="Sections">
+      <button data-vue="jour" class="actif"><span class="ic">☀</span><span>Aujourd'hui</span></button>
+      <button data-vue="prospects"><span class="ic">☰</span><span>Prospects</span></button>
+      <button data-vue="script"><span class="ic">✆</span><span>Script</span></button>
+      <button data-vue="pilotage"><span class="ic">⚙</span><span>Pilotage</span></button>
+    </nav>
+    <button class="sync" id="sync" title="Synchroniser maintenant"><span class="pastille"></span><span class="txt">…</span></button>
+  </div>
+</header>
+<main id="app" class="page"><p class="vide">Chargement…</p></main>
+<div id="volet" class="volet" hidden>
+  <div class="volet-fond" data-fermer></div>
+  <section class="volet-boite" role="dialog" aria-modal="true" aria-labelledby="volet-titre">
+    <div id="volet-contenu"></div>
+  </section>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="vendor/qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
