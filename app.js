@@ -34,6 +34,7 @@ const RESULTATS = [
 const RES = Object.fromEntries(RESULTATS.map((r) => [r.k, r]));
 const AUTRES = [
   { k: "sms", l: "SMS envoyé", ic: "💬" },
+  { k: "message", l: "Message Facebook / formulaire envoyé", ic: "📨" },
   { k: "mail_cloture", l: "Mail de clôture envoyé", ic: "✉️" },
   { k: "rappel_planifie", l: "Planifier un rappel", ic: "⏰", date: "obligatoire" },
   { k: "rdv_fait", l: "RDV / démo faite", ic: "🤝", date: "option" },
@@ -44,9 +45,10 @@ const TYPES = Object.fromEntries(AUTRES.map((a) => [a.k, a]));
 const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
 const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
 const ETAPES = ["appel1", "appel2", "cloture"];
-const ETAPE_L = { appel1: "1er appel", appel2: "2e appel", cloture: "Mail de clôture", rappel: "Rappel", rdv: "RDV" };
+// Plan à 0 € (09/12/2026) : « appel1 » = message écrit le lendemain du mail (SMS, Facebook ou formulaire), plus de 2e appel.
+const ETAPE_L = { appel1: "Message écrit", appel2: "2e contact", cloture: "Mail de clôture", rappel: "Rappel", rdv: "RDV" };
 const ETATS = {
-  a_appeler: { l: "À appeler", c: "info" },
+  a_appeler: { l: "Message à envoyer", c: "info" },
   en_cours: { l: "Relances en cours", c: "" },
   a_rappeler: { l: "À rappeler", c: "tiede" },
   interesse: { l: "Intéressé", c: "vert" },
@@ -392,12 +394,22 @@ function etatProspect(p, evs) {
   const proR = rappel ? { etape: res === "rdv" ? "rdv" : "rappel", date: rappel.slice(0, 10), heure: rappel.length > 10 ? rappel.slice(11, 16) : "" } : null;
   if (["rdv", "interesse", "rappeler", "rdv_fait"].includes(res)) return { etat: res === "rdv" ? "rdv" : res === "rappeler" ? "a_rappeler" : "interesse", prochaine: proR };
   const nb = Math.max(appels.length, (p.faits_md || []).filter((x) => x !== "cloture").length);
-  const etat = nb ? "en_cours" : "a_appeler";
+  const datesEcrit = evs.filter((e) => e.type === "sms" || e.type === "message" || e.sms).map((e) => (e.quand || "").slice(0, 10));
+  if (p.message_ecrit) datesEcrit.push(String(p.message_ecrit).slice(0, 10));
+  const contacte = nb > 0 || datesEcrit.length > 0;
+  const etat = contacte ? "en_cours" : "a_appeler";
   if (proR) return { etat, prochaine: proR };
   const cloture = evs.some((e) => e.type === "mail_cloture") || (p.faits_md || []).includes("cloture");
-  if (nb >= 2 && cloture) return { etat: "sans_suite", prochaine: null };
-  const etape = ETAPES[Math.min(nb, 2)];
-  return { etat, prochaine: { etape, date: (p.plan || {})[etape] || null, heure: "" } };
+  if (contacte && cloture) return { etat: "sans_suite", prochaine: null };
+  const etape = contacte ? "cloture" : "appel1";
+  let date = (p.plan || {})[etape] || null;
+  if (etape === "cloture" && datesEcrit.length) {
+    const plus5 = new Date(datesEcrit.sort().pop() + "T12:00");
+    plus5.setDate(plus5.getDate() + 5);
+    const iso = plus5.toISOString().slice(0, 10);
+    if (!date || iso > date) date = iso;
+  }
+  return { etat, prochaine: { etape, date, heure: "" } };
 }
 
 function signaux(p) {
@@ -422,7 +434,7 @@ function enrichir(p) {
   const et = etatProspect(p, evs);
   const sig = signaux(p);
   const appels = evs.filter((e) => e.type === "appel");
-  const dernierContact = evs.filter((e) => ["appel", "rdv_fait", "sms"].includes(e.type)).pop();
+  const dernierContact = evs.filter((e) => ["appel", "rdv_fait", "sms", "message"].includes(e.type)).pop();
   const contacte = !["programme", "pret", "stock", "autre"].includes(et.etat);
   const nouveau = sig.derniere && (!dernierContact || sig.derniere > new Date(dernierContact.quand));
   return { ...p, evs, ...et, sig, appels, contacte, nouveau, joint: appels.some((a) => JOINTS.has(a.resultat)) };
@@ -504,7 +516,7 @@ function rendreJour() {
   const jour = actifs.filter((p) => p.prochaine.date === a).sort(triAppels);
   const retard = actifs.filter((p) => p.prochaine.date < a).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
   const avenir = actifs.filter((p) => p.prochaine.date > a && p.prochaine.date <= ajoutJours(a, 7)).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
-  const faits = P.filter((p) => p.evs.some((e) => ["appel", "mail_cloture", "rdv_fait"].includes(e.type) && (e.quand || "").startsWith(a)));
+  const faits = P.filter((p) => p.evs.some((e) => ["appel", "mail_cloture", "rdv_fait", "sms", "message"].includes(e.type) && (e.quand || "").startsWith(a)));
   const listes = new Set([...jour, ...retard].map((p) => p.cle));
   const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 1 && !listes.has(p.cle)
     && (Date.now() - p.sig.derniere) < 4 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniere - x.sig.derniere);
@@ -526,8 +538,8 @@ function rendreJour() {
     <div class="kpi"><div class="v">${rdv}</div><div class="l">RDV en cours</div></div>
     <div class="kpi"><div class="v">${clients}</div><div class="l">client(s) · ${Math.max(0, 3 - clients)} place(s) pionnier</div></div>
   </div>`;
-  if (chauds.length) h += `<section class="bloc"><h2>🔥 Activité récente : rappeler vite <span class="compte">${chauds.length}</span></h2><p class="doux petit">Réponse au mail ou démo testée = appel dans l'heure.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniere))}</span>`)).join("")}</div></section>`;
-  h += `<section class="bloc"><h2>📞 À faire aujourd'hui <span class="compte">${jour.length}</span></h2>`;
+  if (chauds.length) h += `<section class="bloc"><h2>🔥 Mains levées : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Plan à 0 € : on n'appelle que ceux-là. Réponse au mail ou démo testée = appel dans l'heure ; démo seulement ouverte = ne dis pas que tu l'as vu.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniere))}</span>`)).join("")}</div></section>`;
+  h += `<section class="bloc"><h2>✍️ À faire aujourd'hui <span class="compte">${jour.length}</span></h2><p class="doux petit">Message écrit = SMS (mobile) ou message Facebook / formulaire (les formulaires : agent navigateur, mission M2). Les textes prêts sont dans le brief de 8 h.</p>`;
   h += jour.length ? `<div class="cartes">${jour.map((p) => carte(p)).join("")}</div>` : `<p class="vide">Rien de prévu aujourd'hui${retard.length ? " (voir les retards ci-dessous)" : ""}.</p>`;
   h += `<details class="sec" style="margin:12px 0 0;box-shadow:none"><summary>Créneaux qui marchent et règles</summary>${md(d.conseils_appel || "")}</details></section>`;
   if (retard.length) h += `<section class="bloc"><h2>⏳ En retard <span class="compte">${retard.length}</span></h2><div class="cartes">${retard.map((p) => carte(p)).join("")}</div></section>`;
