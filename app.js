@@ -3,6 +3,7 @@
  * Site statique public SANS données : tout est lu dans le dépôt PRIVÉ (API GitHub) avec un jeton gardé sur l'appareil
  * (PC et téléphone de Pierre). Sans jeton, le site n'affiche rien.
  *   suivi/donnees.json  ← écrit par les agents (4 h, 8 h, dimanche) : prospects, fiches, signaux, automatisation, script
+ *   suivi/brief.json    ← écrit par l'agent de 8 h (daily.py brief) : brief du jour, onglet « Brief » (plus de mail depuis le 11/12/2026)
  *   suivi/appels.json   ← écrit par CE site : journal des appels (append-only, fusion par id, jamais d'écrasement)
  *   visites en direct   ← Worker suivi-tableau (KV des démos), même jeton
  * La logique etatProspect() est la copie de etat_appels() dans automation/tableau.py (brief de 8 h) : modifier les deux.
@@ -14,11 +15,12 @@ const CONFIG = {
   branche: "main",
   donnees: "suivi/donnees.json",
   appels: "suivi/appels.json",
+  brief: "suivi/brief.json",
   pilotage: "automation/pilotage.toml",
   visites: "https://suivi-tableau.pierrecassagnettes.workers.dev/visites",
   rafraichir: 120000,
 };
-const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil" };
+const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu" };
 
 const RESULTATS = [
   { k: "pas_repondu", l: "Pas répondu", g: "non" },
@@ -68,6 +70,7 @@ const JOURS_LONG = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi
 const S = {
   jeton: localStorage.getItem(LS.jeton) || "",
   donnees: lireLS(LS.donnees),
+  brief: lireLS(LS.brief),
   journal: lireLS(LS.journal) || { version: 1, prospects: {} },
   sha: null,
   visites: null, // {slug: [{d, e, appareil, ville}]} en direct ; null = indisponible (on prend donnees.json)
@@ -237,6 +240,16 @@ async function lireDonnees() {
   if (!r.ok) throw new Error(`donnees.json : ${r.status}`);
   return r.json();
 }
+async function lireBrief() {
+  try {
+    const r = await gh(CONFIG.brief, {}, "application/vnd.github.raw+json");
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    if (e instanceof ErreurAcces) throw e;
+    return null;
+  }
+}
 async function lireFichier(chemin) {
   const r = await gh(chemin);
   if (r.status === 404) return { texte: null, sha: null };
@@ -319,8 +332,9 @@ async function synchroniser(silencieux = false) {
   etatSync("attente", "Synchronisation…");
   try {
     await pousser();
-    const [d, jf, v, pt] = await Promise.all([lireDonnees(), lireFichier(CONFIG.appels), lireVisites(), lireFichier(CONFIG.pilotage).catch(() => ({}))]);
+    const [d, jf, v, pt, br] = await Promise.all([lireDonnees(), lireFichier(CONFIG.appels), lireVisites(), lireFichier(CONFIG.pilotage).catch(() => ({})), lireBrief()]);
     if (d) S.donnees = d;
+    if (br) { S.brief = br; ecrireLS(LS.brief, br); }
     if (S.donnees && pt && pt.texte) appliquerPilotage(pt.texte);
     if (S.donnees) ecrireLS(LS.donnees, S.donnees);
     const distant = jf.texte ? JSON.parse(jf.texte) : { version: 1, prospects: {} };
@@ -552,9 +566,35 @@ function rendreJour() {
   return h;
 }
 
+function briefDuJour() { return S.brief && S.brief.date === auj() ? S.brief : null; }
+function rendreBrief() {
+  const b = S.brief;
+  if (b && b.date === auj()) ecrireLS(LS.briefVu, b.date);
+  majBadgeBrief();
+  if (!b || !b.md) return `<div class="titre-page"><h1>Brief</h1></div><p class="vide">Pas encore de brief publié. L'agent de 8 h le publie ici chaque jour ouvré vers 8 h 05.</p>`;
+  const g = new Date(b.genere);
+  let h = `<div class="titre-page"><h1>${esc(b.objet || "Brief")}</h1><span class="doux">publié ${esc(quandCourt(g))}</span></div>`;
+  if (b.date !== auj()) {
+    const ouvre = ![0, 6].includes(new Date().getDay());
+    const tard = new Date().getHours() * 60 + new Date().getMinutes() >= 8 * 60 + 15;
+    h += `<div class="alerte${ouvre && tard ? " rouge" : ""}">${ouvre && tard ? "Pas de brief aujourd'hui : la tâche de 8 h n'a pas publié (voir claude.ai/code, tâche « brief de 8 h »). " : ""}Ci-dessous, le dernier brief : ${esc(jourCourt(b.date))}.</div>`;
+  }
+  h += `<section class="bloc brief">${md(b.md)}</section>`;
+  return h;
+}
+function majBadgeBrief() {
+  const b = $('#onglets button[data-vue="brief"]');
+  if (!b) return;
+  const nouveau = briefDuJour() && lireLS(LS.briefVu) !== auj();
+  let badge = $(".badge", b);
+  if (nouveau) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = "1"; } else if (badge) badge.remove();
+}
+
 function alertes() {
   const d = S.donnees;
   const out = [];
+  const bj = briefDuJour();
+  if (bj) out.push(`<div class="alerte ok">✉ <b>Brief du jour</b> (${esc(quandCourt(new Date(bj.genere)))}) : ${esc(bj.objet || "")} <button class="bouton petit" data-vue="brief" style="margin-left:8px">Lire le brief</button></div>`);
   const au = d.automatisation || {};
   const genere = new Date(d.genere);
   const age = (Date.now() - genere) / 3600000;
@@ -924,7 +964,8 @@ function rendre() {
   let badge = $(".badge", b);
   if (n) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = n; } else if (badge) badge.remove();
   const focus = document.activeElement && document.activeElement.id === "recherche";
-  const html = { jour: rendreJour, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
+  majBadgeBrief();
+  const html = { brief: rendreBrief, jour: rendreJour, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
   $("#app").innerHTML = html;
   if (focus) { const r = $("#recherche"); r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
   if (S.ouvert && !$("#volet").hidden && !S.saisie) ouvrirFiche(S.ouvert, true);
