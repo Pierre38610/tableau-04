@@ -606,6 +606,11 @@ function alertes() {
   if (au.zoho && au.zoho.feu && au.zoho.feu !== "VERT") out.push(`<div class="alerte rouge">Délivrabilité Zoho : feu ${esc(au.zoho.feu)} (rebonds ${esc(au.zoho.rebonds)}, alertes ${esc(au.zoho.alertes)}).</div>`);
   if (au.pilotage && au.pilotage.actif === false) out.push(`<div class="alerte">Automatisation coupée (agent du matin OFF).</div>`);
   if (au.stock && au.stock.jours < 2) out.push(`<div class="alerte">Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).</div>`);
+  const testSms = ((S.journal.prospects || {})["test-esim@signalcraftapps.com"] || []).filter((e) => !e.supprime && e.type === "sms");
+  if (testSms.length) {
+    const der = testSms[testSms.length - 1];
+    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc(der.texte || "SMS envoyé via MacroDroid")}</div>`);
+  }
   return out.join("");
 }
 
