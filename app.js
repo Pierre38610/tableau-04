@@ -20,7 +20,7 @@ const CONFIG = {
   visites: "https://suivi-tableau.pierrecassagnettes.workers.dev/visites",
   rafraichir: 120000,
 };
-const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu" };
+const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu", notifsVu: "t04_notifs_vu" };
 
 const RESULTATS = [
   { k: "pas_repondu", l: "Pas répondu", g: "non" },
@@ -44,6 +44,7 @@ const AUTRES = [
   { k: "note", l: "Note", ic: "📝" },
 ];
 const TYPES = Object.fromEntries(AUTRES.map((a) => [a.k, a]));
+TYPES.sms_recu = { k: "sms_recu", l: "SMS reçu", ic: "📩" };
 const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
 const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
 const ETAPES = ["appel1", "appel2", "cloture"];
@@ -81,6 +82,7 @@ const S = {
   recherche: "",
   ouvert: null,
   scriptPour: "",
+  notifFiltre: "tout",
   sync: { etat: "ok", texte: "", quand: null },
   erreurVisites: "",
   enCours: false,
@@ -590,6 +592,86 @@ function majBadgeBrief() {
   if (nouveau) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = "1"; } else if (badge) badge.remove();
 }
 
+function collecterNotifications() {
+  const items = [];
+  const vu = localStorage.getItem(LS.notifsVu) || new Date(Date.now() - 48 * 3600000).toISOString();
+  const estNouveau = (q) => q && String(q) > vu;
+  const prospects = (S.journal && S.journal.prospects) || {};
+  for (const [cle, evs] of Object.entries(prospects)) {
+    const nom = cle === "test-esim@signalcraftapps.com" ? "Test eSIM Pierre" : nomDe(cle);
+    const fiche = cle === "test-esim@signalcraftapps.com" ? "" : cle;
+    for (const e of evs || []) {
+      if (e.supprime) continue;
+      if (e.type === "sms_recu") {
+        const ic = e.categorie === "stop" ? "🛑" : e.categorie === "oui" ? "🔥" : "💬";
+        const tag = e.categorie === "stop" ? " (STOP)" : e.categorie === "oui" ? " (OUI)" : "";
+        items.push({ cat: "sms", ic, titre: `SMS reçu${tag} · ${nom}`, detail: e.texte || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+      } else if (e.type === "sms") {
+        items.push({ cat: "sms", ic: "📤", titre: `SMS envoyé · ${nom}`, detail: e.texte || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+      }
+    }
+  }
+  for (const p of tous()) {
+    for (const r of p.sig.rep || []) {
+      items.push({ cat: "mail", ic: "📩", titre: `Mail reçu · ${p.nom}`, detail: r.extrait || r.sujet || "", quand: r.quand, fiche: p.cle, nonLu: estNouveau(r.quand) });
+    }
+    for (const t of p.sig.test || []) {
+      items.push({ cat: "mail", ic: "🔥", titre: `Démo testée · ${p.nom}`, detail: t.resume || "", quand: t.quand, fiche: p.cle, nonLu: estNouveau(t.quand) });
+    }
+    if (p.prochaine && (p.prochaine.etape === "rappel" || p.prochaine.etape === "rdv") && p.prochaine.date && p.prochaine.date <= auj()) {
+      const q = `${p.prochaine.date}T${p.prochaine.heure || "09:00"}:00`;
+      items.push({ cat: "rappel", ic: p.prochaine.etape === "rdv" ? "🤝" : "⏰", titre: `${p.prochaine.etape === "rdv" ? "RDV" : "Rappel"} · ${p.nom}`, detail: libProchaine(p), quand: q, fiche: p.cle, nonLu: p.prochaine.date === auj() && estNouveau(q) });
+    }
+  }
+  if (S.brief && S.brief.genere) {
+    items.push({ cat: "brief", ic: "✉", titre: `Brief du jour · ${S.brief.objet || "Brief"}`, detail: `Publié ${quandCourt(new Date(S.brief.genere))}`, quand: S.brief.genere, vue: "brief", nonLu: estNouveau(S.brief.genere) });
+  }
+  return items.sort((a, b) => String(b.quand || "").localeCompare(String(a.quand || "")));
+}
+
+function majBadgeNotifs() {
+  const b = $("#notif-badge");
+  if (!b) return;
+  const n = collecterNotifications().filter((x) => x.nonLu).length;
+  b.hidden = n === 0;
+  b.textContent = n > 99 ? "99+" : String(n);
+}
+
+function rendreNotifsListe(vuAvant) {
+  const tousItems = collecterNotifications();
+  const filtres = [
+    ["tout", "Tout", tousItems.length],
+    ["sms", "SMS", tousItems.filter((x) => x.cat === "sms").length],
+    ["mail", "Mails & démos", tousItems.filter((x) => x.cat === "mail").length],
+    ["rappel", "Brief & rappels", tousItems.filter((x) => x.cat === "rappel" || x.cat === "brief").length],
+  ];
+  const liste = tousItems.filter((x) => {
+    if (S.notifFiltre === "tout") return true;
+    if (S.notifFiltre === "rappel") return x.cat === "rappel" || x.cat === "brief";
+    return x.cat === S.notifFiltre;
+  });
+  return `<div class="volet-tete"><div><h2 id="volet-titre">🔔 Notifications</h2><div class="doux petit">Briefs, SMS envoyés/reçus, mails, démos testées et rappels.</div></div><button class="bouton petit" data-fermer>Fermer</button></div>
+    <div class="notif-filtres">${filtres.map(([k, l, n]) => `<button class="${S.notifFiltre === k ? "actif" : ""}" data-notif-filtre="${k}">${esc(l)} (${n})</button>`).join("")}</div>
+    ${liste.length ? `<ul class="notif-liste">${liste.slice(0, 80).map((it) => {
+      const attrs = it.fiche ? `data-fiche="${esc(it.fiche)}"` : it.vue ? `data-notif-vue="${esc(it.vue)}"` : "";
+      const nonLu = vuAvant ? (it.quand && String(it.quand) > vuAvant) : it.nonLu;
+      const qTxt = it.quand ? quandCourt(new Date(it.quand)) : "";
+      return `<li class="notif-item${attrs ? " cliquable" : ""}${nonLu ? " non-lu" : ""}" ${attrs}><span>${it.ic}</span><div><div class="titre">${esc(it.titre)}</div>${it.detail ? `<div class="detail">${esc(it.detail)}</div>` : ""}</div><span class="q">${esc(qTxt)}</span></li>`;
+    }).join("")}</ul>` : `<p class="vide">Aucune notification dans cette catégorie.</p>`}`;
+}
+
+function ouvrirNotifs(garderVu = false) {
+  const vuAvant = garderVu ? ouvrirNotifs.vuAvant : (localStorage.getItem(LS.notifsVu) || new Date(Date.now() - 48 * 3600000).toISOString());
+  ouvrirNotifs.vuAvant = vuAvant;
+  S.ouvert = null;
+  $("#volet-contenu").innerHTML = rendreNotifsListe(vuAvant);
+  $("#volet").hidden = false;
+  if (!garderVu) {
+    localStorage.setItem(LS.notifsVu, new Date().toISOString());
+    majBadgeNotifs();
+  }
+}
+
 function alertes() {
   const d = S.donnees;
   const out = [];
@@ -606,10 +688,13 @@ function alertes() {
   if (au.zoho && au.zoho.feu && au.zoho.feu !== "VERT") out.push(`<div class="alerte rouge">Délivrabilité Zoho : feu ${esc(au.zoho.feu)} (rebonds ${esc(au.zoho.rebonds)}, alertes ${esc(au.zoho.alertes)}).</div>`);
   if (au.pilotage && au.pilotage.actif === false) out.push(`<div class="alerte">Automatisation coupée (agent du matin OFF).</div>`);
   if (au.stock && au.stock.jours < 2) out.push(`<div class="alerte">Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).</div>`);
-  const testSms = ((S.journal.prospects || {})["test-esim@signalcraftapps.com"] || []).filter((e) => !e.supprime && e.type === "sms");
-  if (testSms.length) {
-    const der = testSms[testSms.length - 1];
-    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc(der.texte || "SMS envoyé via MacroDroid")}</div>`);
+  const testEvs = (S.journal.prospects || {})["test-esim@signalcraftapps.com"] || [];
+  const testSms = testEvs.filter((e) => !e.supprime && e.type === "sms");
+  const testRecus = testEvs.filter((e) => !e.supprime && e.type === "sms_recu");
+  if (testSms.length || testRecus.length) {
+    const der = (testRecus.length ? testRecus : testSms)[(testRecus.length ? testRecus : testSms).length - 1];
+    const recuTxt = testRecus.length ? ` · 📩 ${testRecus.length} réponse(s) reçue(s) (dernière : « ${testRecus[testRecus.length - 1].texte} »)` : "";
+    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc((testSms[testSms.length - 1] || der).texte || "SMS envoyé via MacroDroid")}${esc(recuTxt)}</div>`);
   }
   return out.join("");
 }
@@ -970,6 +1055,7 @@ function rendre() {
   if (n) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = n; } else if (badge) badge.remove();
   const focus = document.activeElement && document.activeElement.id === "recherche";
   majBadgeBrief();
+  majBadgeNotifs();
   const html = { brief: rendreBrief, jour: rendreJour, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
   $("#app").innerHTML = html;
   if (focus) { const r = $("#recherche"); r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
@@ -986,6 +1072,11 @@ document.addEventListener("click", async (ev) => {
     return;
   }
   if (t.closest("[data-fermer]")) return fermerFiche();
+  if (t.closest("#btn-notifs")) return ouvrirNotifs();
+  const nf = t.closest("[data-notif-filtre]");
+  if (nf) { S.notifFiltre = nf.dataset.notifFiltre; return ouvrirNotifs(true); }
+  const nv = t.closest("[data-notif-vue]");
+  if (nv) { S.vue = nv.dataset.notifVue; fermerFiche(); window.scrollTo(0, 0); return rendre(); }
   const vue = t.closest("[data-vue]");
   if (vue) { S.vue = vue.dataset.vue; window.scrollTo(0, 0); return rendre(); }
   const flt = t.closest("[data-filtre]");
