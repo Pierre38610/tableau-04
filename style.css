@@ -97,6 +97,17 @@ h3 { font-size: 15px; }
 .alerte { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: var(--tiede-clair); color: var(--texte); border: 1px solid color-mix(in srgb, var(--tiede) 30%, transparent); }
 .alerte.rouge { background: var(--chaud-clair); border-color: color-mix(in srgb, var(--chaud) 35%, transparent); }
 .alerte.ok { background: var(--vert-clair); border-color: color-mix(in srgb, var(--vert) 25%, transparent); }
+.alerte.avec-fermer { display: flex; align-items: flex-start; gap: 8px; }
+.alerte-txt { flex: 1; min-width: 0; }
+.alerte-fermer {
+  flex: none; background: transparent; border: 0; color: inherit; opacity: .6;
+  font-size: 16px; line-height: 1; width: 26px; height: 26px; margin: -3px -4px -3px 0;
+  border-radius: 7px; display: inline-flex; align-items: center; justify-content: center;
+}
+.alerte-fermer:hover, .alerte-fermer:focus-visible { opacity: 1; background: rgba(0,0,0,.08); }
+@media (prefers-color-scheme: dark) {
+  .alerte-fermer:hover, .alerte-fermer:focus-visible { background: rgba(255,255,255,.12); }
+}
 
 /* KPI */
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 10px; margin-bottom: 14px; }

@@ -20,7 +20,7 @@ const CONFIG = {
   visites: "https://suivi-tableau.pierrecassagnettes.workers.dev/visites",
   rafraichir: 120000,
 };
-const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu", notifsVu: "t04_notifs_vu" };
+const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu", notifsVu: "t04_notifs_vu", alertesFermees: "t04_alertes_fermees" };
 
 const RESULTATS = [
   { k: "pas_repondu", l: "Pas répondu", g: "non" },
@@ -591,7 +591,7 @@ function rendreBrief() {
   if (b.date !== auj()) {
     const ouvre = ![0, 6].includes(new Date().getDay());
     const tard = new Date().getHours() * 60 + new Date().getMinutes() >= 8 * 60 + 15;
-    h += `<div class="alerte${ouvre && tard ? " rouge" : ""}">${ouvre && tard ? "Pas de brief aujourd'hui : la tâche de 8 h n'a pas publié (voir claude.ai/code, tâche « brief de 8 h »). " : ""}Ci-dessous, le dernier brief : ${esc(jourCourt(b.date))}.</div>`;
+    h += bandeau(`brief_ancien:${auj()}:${b.date}:${ouvre && tard ? "tard" : "normal"}`, ouvre && tard ? "rouge" : "", `${ouvre && tard ? "Pas de brief aujourd'hui : la tâche de 8 h n'a pas publié (voir claude.ai/code, tâche « brief de 8 h »). " : ""}Ci-dessous, le dernier brief : ${esc(jourCourt(b.date))}.`);
   }
   h += `<section class="bloc brief">${md(b.md)}</section>`;
   return h;
@@ -698,22 +698,39 @@ function ouvrirNotifs(garderVu = false) {
   }
 }
 
+function alertesFermees() {
+  const m = lireLS(LS.alertesFermees);
+  return m && typeof m === "object" ? m : {};
+}
+function fermerAlerte(cle) {
+  const m = alertesFermees();
+  const limite = Date.now() - 14 * 86400000;
+  for (const k of Object.keys(m)) if (m[k] < limite) delete m[k];
+  m[cle] = Date.now();
+  ecrireLS(LS.alertesFermees, m);
+}
+function bandeau(cle, cls, html) {
+  if (alertesFermees()[cle]) return "";
+  return `<div class="alerte${cls ? " " + cls : ""} avec-fermer"><div class="alerte-txt">${html}</div><button type="button" class="alerte-fermer" data-fermer-alerte="${esc(cle)}" aria-label="Fermer ce bandeau" title="Fermer">✕</button></div>`;
+}
+
 function alertes() {
   const d = S.donnees;
   const out = [];
+  const push = (cle, cls, html) => { const b = bandeau(cle, cls, html); if (b) out.push(b); };
   const bj = briefDuJour();
-  if (bj) out.push(`<div class="alerte ok">✉ <b>Brief du jour</b> (${esc(quandCourt(new Date(bj.genere)))}) : ${esc(bj.objet || "")} <button class="bouton petit" data-vue="brief" style="margin-left:8px">Lire le brief</button></div>`);
+  if (bj) push(`brief:${bj.date}:${bj.genere || ""}`, "ok", `✉ <b>Brief du jour</b> (${esc(quandCourt(new Date(bj.genere)))}) : ${esc(bj.objet || "")} <button class="bouton petit" data-vue="brief" style="margin-left:8px">Lire le brief</button>`);
   const au = d.automatisation || {};
   const genere = new Date(d.genere);
   const age = (Date.now() - genere) / 3600000;
-  if (age > 30) out.push(`<div class="alerte">Données des agents vieilles de ${Math.round(age)} h (dernière mise à jour : ${esc(quandCourt(genere))}). Les appels notés ici restent à jour.</div>`);
+  if (age > 30) push(`age:${d.genere || auj()}`, "", `Données des agents vieilles de ${Math.round(age)} h (dernière mise à jour : ${esc(quandCourt(genere))}). Les appels notés ici restent à jour.`);
   if (d.controle && d.controle.notes && d.controle.notes.length && (d.controle.quand || "").startsWith(auj())) {
-    out.push(`<div class="alerte ok"><b>Contrôle du ${esc(d.controle.par || "brief")} :</b> ${d.controle.notes.map(inline).join(" ")}</div>`);
+    push(`controle:${d.controle.quand}:${d.controle.notes.join("|")}`, "ok", `<b>Contrôle du ${esc(d.controle.par || "brief")} :</b> ${d.controle.notes.map(inline).join(" ")}`);
   }
-  if ((au.validations || []).length) out.push(`<div class="alerte">🎬 ${au.validations.length} vidéo(s) attendent ta validation (onglet Pilotage).</div>`);
-  if (au.zoho && au.zoho.feu && au.zoho.feu !== "VERT") out.push(`<div class="alerte rouge">Délivrabilité Zoho : feu ${esc(au.zoho.feu)} (rebonds ${esc(au.zoho.rebonds)}, alertes ${esc(au.zoho.alertes)}).</div>`);
-  if (au.pilotage && au.pilotage.actif === false) out.push(`<div class="alerte">Automatisation coupée (agent du matin OFF).</div>`);
-  if (au.stock && au.stock.jours < 2) out.push(`<div class="alerte">Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).</div>`);
+  if ((au.validations || []).length) push(`validations:${au.validations.map((v) => `${v.entreprise}:${v.etat}`).join("|")}`, "", `🎬 ${au.validations.length} vidéo(s) attendent ta validation (onglet Pilotage).`);
+  if (au.zoho && au.zoho.feu && au.zoho.feu !== "VERT") push(`zoho:${au.zoho.feu}:${au.zoho.rebonds}:${au.zoho.alertes}`, "rouge", `Délivrabilité Zoho : feu ${esc(au.zoho.feu)} (rebonds ${esc(au.zoho.rebonds)}, alertes ${esc(au.zoho.alertes)}).`);
+  if (au.pilotage && au.pilotage.actif === false) push(`pilotage_off:${auj()}`, "", `Automatisation coupée (agent du matin OFF).`);
+  if (au.stock && au.stock.jours < 2) push(`stock:${auj()}:${au.stock.total}`, "", `Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).`);
   const testEvs = (S.journal.prospects || {})["test-esim@signalcraftapps.com"] || [];
   const testSms = testEvs.filter((e) => !e.supprime && e.type === "sms" && (e.quand || "").startsWith(auj()));
   const testRecus = testEvs.filter((e) => !e.supprime && e.type === "sms_recu" && (e.quand || "").startsWith(auj()));
@@ -722,12 +739,14 @@ function alertes() {
     const der = (testIa.length ? testIa : testRecus.length ? testRecus : testSms).slice(-1)[0];
     const recuTxt = testRecus.length ? ` · 📩 ${testRecus.length} réponse(s) reçue(s) (dernière : « ${testRecus[testRecus.length - 1].texte} »)` : "";
     const iaTxt = testIa.length ? ` · 🤖 ${testIa[testIa.length - 1].texte || testIa[testIa.length - 1].resume}` : "";
-    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc((testSms[testSms.length - 1] || der).texte || "SMS envoyé via MacroDroid")}${esc(recuTxt)}${esc(iaTxt)}</div>`);
+    push(`test_sms:${auj()}:${der.quand || ""}:${testSms.length}:${testRecus.length}:${testIa.length}`, "ok", `💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc((testSms[testSms.length - 1] || der).texte || "SMS envoyé via MacroDroid")}${esc(recuTxt)}${esc(iaTxt)}`);
   }
   const actionsIa = tous().filter((p) => ouvert(p) && p.nouveau && (p.sig.iaRep || []).some((e) => e.quand && Date.now() - new Date(e.quand) < 7 * 86400000));
-  for (const p of actionsIa.slice(0, 4)) {
+  let nbIa = 0;
+  for (const p of actionsIa) {
     const derIa = p.sig.iaRep[p.sig.iaRep.length - 1];
-    out.push(`<div class="alerte ok">🔔 <b>Action requise · ${esc(p.nom)}</b> : ${esc(derIa.resume || derIa.texte || "Réponse à traiter")} <button class="bouton petit" data-fiche="${esc(p.cle)}" style="margin-left:8px">Ouvrir la fiche</button></div>`);
+    const b = bandeau(`ia:${p.cle}:${derIa.quand || ""}`, "ok", `🔔 <b>Action requise · ${esc(p.nom)}</b> : ${esc(derIa.resume || derIa.texte || "Réponse à traiter")} <button class="bouton petit" data-fiche="${esc(p.cle)}" style="margin-left:8px">Ouvrir la fiche</button>`);
+    if (b) { out.push(b); if (++nbIa >= 4) break; }
   }
   return out.join("");
 }
@@ -1111,6 +1130,13 @@ document.addEventListener("click", async (ev) => {
   if (c) {
     ev.preventDefault();
     try { await navigator.clipboard.writeText(COPIES[+c.dataset.copier]); toast("Copié ✓"); } catch { toast("Copie impossible"); }
+    return;
+  }
+  const fa = t.closest("[data-fermer-alerte]");
+  if (fa) {
+    fermerAlerte(fa.dataset.fermerAlerte);
+    const el = fa.closest(".alerte");
+    if (el) el.remove();
     return;
   }
   if (t.closest("[data-fermer]")) return fermerFiche();
