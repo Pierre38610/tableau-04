@@ -45,6 +45,8 @@ const AUTRES = [
 ];
 const TYPES = Object.fromEntries(AUTRES.map((a) => [a.k, a]));
 TYPES.sms_recu = { k: "sms_recu", l: "SMS reçu", ic: "📩" };
+TYPES.mail_recu = { k: "mail_recu", l: "Mail reçu", ic: "📩" };
+TYPES.alerte_ia = { k: "alerte_ia", l: "Triage IA", ic: "🤖" };
 const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
 const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
 const AUTO_REPLY_RE = /r[ée]ponse\s+automatique|auto[- ]?reply|out\s+of\s+office|automatic\s+reply|accus[ée]\s+de\s+r[ée]ception|(nous\s+)?avons\s+bien\s+re[çc]u\s+votre\s+(demande|message|mail|e-?mail|courriel)|votre\s+(demande|message)\s+a\s+bien\s+[ée]t[ée]\s+(re[çc]u|enregistr[ée])|merci\s+(pour|de)\s+votre\s+(message|demande).*reviendrons|ne\s+pas\s+r[ée]pondre|no[- ]?reply|message\s+automatique|en\s+cong[ée]s?|fermeture\s+(annuelle|exceptionnelle)|actuellement\s+absent/i;
@@ -446,12 +448,13 @@ function signaux(p) {
   const repAuto = repTous.filter((r) => estReponseAuto(r));
   const test = (p.signaux.demo_testee || []).filter((t) => !envoi || new Date(t.quand) >= envoi);
   const smsRep = evenements(p.cle).filter((e) => e.type === "sms_recu" && e.categorie !== "stop");
-  const datesMain = [...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand)), ...smsRep.map((e) => new Date(e.quand))].filter((d) => !isNaN(d));
+  const iaRep = evenements(p.cle).filter((e) => (e.type === "mail_recu" || e.type === "alerte_ia") && e.action_requise);
+  const datesMain = [...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand)), ...smsRep.map((e) => new Date(e.quand)), ...iaRep.map((e) => new Date(e.quand))].filter((d) => !isNaN(d));
   const dates = [...vis.map((v) => v.d), ...datesMain].filter((d) => !isNaN(d));
   const derniere = dates.length ? new Date(Math.max(...dates)) : null;
   const derniereMain = datesMain.length ? new Date(Math.max(...datesMain)) : null;
-  const chaleur = rep.length || test.length || smsRep.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
-  return { vis, n, rep, repAuto, test, smsRep, derniere, derniereMain, chaleur, suivi: !!(p.slug && p.suivi_visites) };
+  const chaleur = rep.length || test.length || smsRep.length || iaRep.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
+  return { vis, n, rep, repAuto, test, smsRep, iaRep, derniere, derniereMain, chaleur, suivi: !!(p.slug && p.suivi_visites) };
 }
 
 function enrichir(p) {
@@ -606,6 +609,7 @@ function collecterNotifications() {
   const vu = localStorage.getItem(LS.notifsVu) || new Date(Date.now() - 48 * 3600000).toISOString();
   const estNouveau = (q) => q && String(q) > vu;
   const prospects = (S.journal && S.journal.prospects) || {};
+  const mailDejaEnJournal = new Set();
   for (const [cle, evs] of Object.entries(prospects)) {
     const nom = cle === "test-esim@signalcraftapps.com" ? "Test eSIM Pierre" : nomDe(cle);
     const fiche = cle === "test-esim@signalcraftapps.com" ? "" : cle;
@@ -617,11 +621,24 @@ function collecterNotifications() {
         items.push({ cat: "sms", ic, titre: `SMS reçu${tag} · ${nom}`, detail: e.texte || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
       } else if (e.type === "sms") {
         items.push({ cat: "sms", ic: "📤", titre: `SMS envoyé · ${nom}`, detail: e.texte || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+      } else if (e.type === "mail_recu") {
+        mailDejaEnJournal.add(`${cle}|${(e.quand || "").slice(0, 16)}`);
+        const ic = e.action_requise ? "🔔" : "🛑";
+        const titre = e.action_requise ? `Action requise (mail) · ${nom}` : `Refus mail (bloqué auto) · ${nom}`;
+        items.push({ cat: "mail", ic, titre, detail: e.resume || e.texte || e.objet || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+      } else if (e.type === "alerte_ia") {
+        if (cle === "test-esim@signalcraftapps.com") {
+          items.push({ cat: "sms", ic: "🤖", titre: `Test agent IA · ${nom}`, detail: `${e.resume || ""} — ${e.texte || ""}`, quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+        } else if (e.action_requise) {
+          const cat = e.canal === "sms" ? "sms" : "mail";
+          items.push({ cat, ic: "🔔", titre: `Action requise (${e.canal || "IA"}) · ${nom}`, detail: e.resume || e.texte || "", quand: e.quand, fiche, nonLu: estNouveau(e.quand) });
+        }
       }
     }
   }
   for (const p of tous()) {
     for (const r of p.sig.rep || []) {
+      if (mailDejaEnJournal.has(`${p.cle}|${(r.quand || "").slice(0, 16)}`)) continue;
       items.push({ cat: "mail", ic: "📩", titre: `Mail reçu · ${p.nom}`, detail: r.extrait || r.sujet || "", quand: r.quand, fiche: p.cle, nonLu: estNouveau(r.quand) });
     }
     for (const t of p.sig.test || []) {
@@ -700,10 +717,17 @@ function alertes() {
   const testEvs = (S.journal.prospects || {})["test-esim@signalcraftapps.com"] || [];
   const testSms = testEvs.filter((e) => !e.supprime && e.type === "sms" && (e.quand || "").startsWith(auj()));
   const testRecus = testEvs.filter((e) => !e.supprime && e.type === "sms_recu" && (e.quand || "").startsWith(auj()));
-  if (testSms.length || testRecus.length) {
-    const der = (testRecus.length ? testRecus : testSms)[(testRecus.length ? testRecus : testSms).length - 1];
+  const testIa = testEvs.filter((e) => !e.supprime && e.type === "alerte_ia" && (e.quand || "").startsWith(auj()));
+  if (testSms.length || testRecus.length || testIa.length) {
+    const der = (testIa.length ? testIa : testRecus.length ? testRecus : testSms).slice(-1)[0];
     const recuTxt = testRecus.length ? ` · 📩 ${testRecus.length} réponse(s) reçue(s) (dernière : « ${testRecus[testRecus.length - 1].texte} »)` : "";
-    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc((testSms[testSms.length - 1] || der).texte || "SMS envoyé via MacroDroid")}${esc(recuTxt)}</div>`);
+    const iaTxt = testIa.length ? ` · 🤖 ${testIa[testIa.length - 1].texte || testIa[testIa.length - 1].resume}` : "";
+    out.push(`<div class="alerte ok">💬 <b>Test SMS eSIM réussi</b> (${esc(quandCourt(new Date(der.quand)))}) : ${esc((testSms[testSms.length - 1] || der).texte || "SMS envoyé via MacroDroid")}${esc(recuTxt)}${esc(iaTxt)}</div>`);
+  }
+  const actionsIa = tous().filter((p) => ouvert(p) && p.nouveau && (p.sig.iaRep || []).some((e) => e.quand && Date.now() - new Date(e.quand) < 7 * 86400000));
+  for (const p of actionsIa.slice(0, 4)) {
+    const derIa = p.sig.iaRep[p.sig.iaRep.length - 1];
+    out.push(`<div class="alerte ok">🔔 <b>Action requise · ${esc(p.nom)}</b> : ${esc(derIa.resume || derIa.texte || "Réponse à traiter")} <button class="bouton petit" data-fiche="${esc(p.cle)}" style="margin-left:8px">Ouvrir la fiche</button></div>`);
   }
   return out.join("");
 }
@@ -974,28 +998,36 @@ function appliquerPilotage(toml) {
   if (off) pil.jours_off = [...off.matchAll(/"(\d{4}-\d{2}-\d{2})"/g)].map((x) => x[1]);
 }
 
-async function basculerPilotage(cle) {
+function basculerPilotage(cle) {
   const pil = (S.donnees.automatisation || {}).pilotage || {};
   const nv = !pil[cle];
-  const lib = cle === "actif" ? "l'automatisation (agent du matin)" : "l'envoi des mails par l'agent";
-  if (!confirm(`${nv ? "Rallumer" : "Couper"} ${lib} ? Pris en compte au prochain réveil de 4 h.`)) return;
-  try {
-    etatSync("attente", "Écriture…");
-    const { texte, sha } = await lireFichier(CONFIG.pilotage);
-    const re = new RegExp(`^${cle}\\s*=\\s*(true|false)`, "m");
-    if (!texte || !re.test(texte)) throw new Error(`ligne « ${cle} = … » introuvable`);
-    const r = await ecrireFichier(CONFIG.pilotage, texte.replace(re, `${cle} = ${nv}`), sha, `pilotage (tableau, ${appareil()}) : ${cle} = ${nv}`);
-    if (r.conflit) throw new Error("fichier modifié entre-temps, réessaie");
-    pil[cle] = nv;
-    ecrireLS(LS.donnees, S.donnees);
-    toast(`${cle === "actif" ? "Automatisation" : "Envoi des mails"} : ${nv ? "ON" : "OFF"} ✓`);
-    etatSync("ok", "À jour");
-    rendre();
-  } catch (e) {
-    if (e instanceof ErreurAcces) return rendreAcces("Jeton refusé par GitHub.");
-    etatSync("erreur", "Erreur");
-    toast(`Impossible : ${e.message || e}`);
-  }
+  const libs = {
+    actif: ["l'automatisation (agent du matin)", "Automatisation"],
+    envoi_mails: ["l'envoi des mails par l'agent", "Envoi des mails"],
+    sms_auto: ["l'envoi automatique des SMS", "SMS auto"],
+    triage_ia: ["le triage IA des réponses", "Triage IA"],
+  };
+  const [lib, labelToast] = libs[cle] || [cle, cle];
+  return (async () => {
+    if (!confirm(`${nv ? "Rallumer" : "Couper"} ${lib} ?`)) return;
+    try {
+      etatSync("attente", "Écriture…");
+      const { texte, sha } = await lireFichier(CONFIG.pilotage);
+      const re = new RegExp(`^${cle}\\s*=\\s*(true|false)`, "m");
+      if (!texte || !re.test(texte)) throw new Error(`ligne « ${cle} = … » introuvable`);
+      const r = await ecrireFichier(CONFIG.pilotage, texte.replace(re, `${cle} = ${nv}`), sha, `pilotage (tableau, ${appareil()}) : ${cle} = ${nv}`);
+      if (r.conflit) throw new Error("fichier modifié entre-temps, réessaie");
+      pil[cle] = nv;
+      ecrireLS(LS.donnees, S.donnees);
+      toast(`${labelToast} : ${nv ? "ON" : "OFF"} ✓`);
+      etatSync("ok", "À jour");
+      rendre();
+    } catch (e) {
+      if (e instanceof ErreurAcces) return rendreAcces("Jeton refusé par GitHub.");
+      etatSync("erreur", "Erreur");
+      toast(`Impossible : ${e.message || e}`);
+    }
+  })();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
