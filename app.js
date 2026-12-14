@@ -47,6 +47,10 @@ const TYPES = Object.fromEntries(AUTRES.map((a) => [a.k, a]));
 TYPES.sms_recu = { k: "sms_recu", l: "SMS reçu", ic: "📩" };
 const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
 const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
+const AUTO_REPLY_RE = /r[ée]ponse\s+automatique|auto[- ]?reply|out\s+of\s+office|automatic\s+reply|accus[ée]\s+de\s+r[ée]ception|(nous\s+)?avons\s+bien\s+re[çc]u\s+votre\s+(demande|message|mail|e-?mail|courriel)|votre\s+(demande|message)\s+a\s+bien\s+[ée]t[ée]\s+(re[çc]u|enregistr[ée])|merci\s+(pour|de)\s+votre\s+(message|demande).*reviendrons|ne\s+pas\s+r[ée]pondre|no[- ]?reply|message\s+automatique|en\s+cong[ée]s?|fermeture\s+(annuelle|exceptionnelle)|actuellement\s+absent/i;
+function estReponseAuto(r) {
+  return Boolean(r && (r.auto || AUTO_REPLY_RE.test(`${r.objet || ""} ${r.extrait || ""}`)));
+}
 const ETAPES = ["appel1", "appel2", "cloture"];
 // Plan à 0 € (09/12/2026) : « appel1 » = message écrit le lendemain du mail (SMS, Facebook ou formulaire), plus de 2e appel.
 const ETAPE_L = { appel1: "Message écrit", appel2: "2e contact", cloture: "Mail de clôture", rappel: "Rappel", rdv: "RDV" };
@@ -437,12 +441,17 @@ function signaux(p) {
   }
   const n = { vue: 0, video: 0, calcul: 0 };
   for (const v of vis) n[v.e] = (n[v.e] || 0) + 1;
-  const rep = p.signaux.reponses || [];
-  const test = p.signaux.demo_testee || [];
-  const dates = [...vis.map((v) => v.d), ...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand))].filter((d) => !isNaN(d));
+  const repTous = p.signaux.reponses || [];
+  const rep = repTous.filter((r) => !estReponseAuto(r));
+  const repAuto = repTous.filter((r) => estReponseAuto(r));
+  const test = (p.signaux.demo_testee || []).filter((t) => !envoi || new Date(t.quand) >= envoi);
+  const smsRep = evenements(p.cle).filter((e) => e.type === "sms_recu" && e.categorie !== "stop");
+  const datesMain = [...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand)), ...smsRep.map((e) => new Date(e.quand))].filter((d) => !isNaN(d));
+  const dates = [...vis.map((v) => v.d), ...datesMain].filter((d) => !isNaN(d));
   const derniere = dates.length ? new Date(Math.max(...dates)) : null;
-  const chaleur = rep.length || test.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
-  return { vis, n, rep, test, derniere, chaleur, suivi: !!(p.slug && p.suivi_visites) };
+  const derniereMain = datesMain.length ? new Date(Math.max(...datesMain)) : null;
+  const chaleur = rep.length || test.length || smsRep.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
+  return { vis, n, rep, repAuto, test, smsRep, derniere, derniereMain, chaleur, suivi: !!(p.slug && p.suivi_visites) };
 }
 
 function enrichir(p) {
@@ -452,7 +461,7 @@ function enrichir(p) {
   const appels = evs.filter((e) => e.type === "appel");
   const dernierContact = evs.filter((e) => ["appel", "rdv_fait", "sms", "message"].includes(e.type)).pop();
   const contacte = !["programme", "pret", "stock", "autre"].includes(et.etat);
-  const nouveau = sig.derniere && (!dernierContact || sig.derniere > new Date(dernierContact.quand));
+  const nouveau = Boolean(sig.derniereMain && (!dernierContact || sig.derniereMain > new Date(dernierContact.quand)));
   return { ...p, evs, ...et, sig, appels, contacte, nouveau, joint: appels.some((a) => JOINTS.has(a.resultat)) };
 }
 function tous() { return ((S.donnees && S.donnees.prospects) || []).map(enrichir); }
@@ -534,8 +543,8 @@ function rendreJour() {
   const avenir = actifs.filter((p) => p.prochaine.date > a && p.prochaine.date <= ajoutJours(a, 7)).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
   const faits = P.filter((p) => p.evs.some((e) => ["appel", "mail_cloture", "rdv_fait", "sms", "message"].includes(e.type) && (e.quand || "").startsWith(a)));
   const listes = new Set([...jour, ...retard].map((p) => p.cle));
-  const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 1 && !listes.has(p.cle)
-    && (Date.now() - p.sig.derniere) < 4 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniere - x.sig.derniere);
+  const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 3 && p.sig.derniereMain
+    && (Date.now() - p.sig.derniereMain) < 10 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniereMain - x.sig.derniereMain);
   const sansDate = P.filter((p) => p.contacte && ["interesse", "a_rappeler", "rdv"].includes(p.etat) && !(p.prochaine && p.prochaine.date));
   const mails = P.filter((p) => (p.envoi || "").startsWith(a)).sort((x, y) => x.envoi.localeCompare(y.envoi));
   const d = S.donnees;
@@ -554,7 +563,7 @@ function rendreJour() {
     <div class="kpi"><div class="v">${rdv}</div><div class="l">RDV en cours</div></div>
     <div class="kpi"><div class="v">${clients}</div><div class="l">client(s) · ${Math.max(0, 3 - clients)} place(s) pionnier</div></div>
   </div>`;
-  if (chauds.length) h += `<section class="bloc"><h2>🔥 Mains levées : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Plan à 0 € : on n'appelle que ceux-là. Réponse au mail ou démo testée = appel dans l'heure ; démo seulement ouverte = ne dis pas que tu l'as vu.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniere))}</span>`)).join("")}</div></section>`;
+  if (chauds.length) h += `<section class="bloc"><h2>🔥 Mains levées : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Plan à 0 € : uniquement les vraies mains levées (réponse humaine au mail, réponse SMS ou démo testée). Les simples vues et réponses automatiques reçoivent le SMS normal.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniereMain))}</span>`)).join("")}</div></section>`;
   h += `<section class="bloc"><h2>✍️ À faire aujourd'hui <span class="compte">${jour.length}</span></h2><p class="doux petit">Message écrit = SMS (mobile) ou message Facebook / formulaire (les formulaires : agent navigateur, mission M2). Les textes prêts sont dans le brief de 8 h.</p>`;
   h += jour.length ? `<div class="cartes">${jour.map((p) => carte(p)).join("")}</div>` : `<p class="vide">Rien de prévu aujourd'hui${retard.length ? " (voir les retards ci-dessous)" : ""}.</p>`;
   h += `<details class="sec" style="margin:12px 0 0;box-shadow:none"><summary>Créneaux qui marchent et règles</summary>${md(d.conseils_appel || "")}</details></section>`;
@@ -689,8 +698,8 @@ function alertes() {
   if (au.pilotage && au.pilotage.actif === false) out.push(`<div class="alerte">Automatisation coupée (agent du matin OFF).</div>`);
   if (au.stock && au.stock.jours < 2) out.push(`<div class="alerte">Stock bas : ${au.stock.total} prospect(s) « À contacter » (~${au.stock.jours} jour(s) d'envoi).</div>`);
   const testEvs = (S.journal.prospects || {})["test-esim@signalcraftapps.com"] || [];
-  const testSms = testEvs.filter((e) => !e.supprime && e.type === "sms");
-  const testRecus = testEvs.filter((e) => !e.supprime && e.type === "sms_recu");
+  const testSms = testEvs.filter((e) => !e.supprime && e.type === "sms" && (e.quand || "").startsWith(auj()));
+  const testRecus = testEvs.filter((e) => !e.supprime && e.type === "sms_recu" && (e.quand || "").startsWith(auj()));
   if (testSms.length || testRecus.length) {
     const der = (testRecus.length ? testRecus : testSms)[(testRecus.length ? testRecus : testSms).length - 1];
     const recuTxt = testRecus.length ? ` · 📩 ${testRecus.length} réponse(s) reçue(s) (dernière : « ${testRecus[testRecus.length - 1].texte} »)` : "";
@@ -933,6 +942,7 @@ function rendrePilotage() {
     <div class="barre-actions" style="margin-bottom:10px">
       <button class="bouton ${pil.actif ? "plein" : ""}" data-pilote="actif">${pil.actif ? "● Automatisation ON" : "○ Automatisation OFF"}</button>
       <button class="bouton ${pil.envoi_mails ? "plein" : ""}" data-pilote="envoi_mails">${pil.envoi_mails ? "● Envoi des mails ON" : "○ Envoi des mails OFF"}</button>
+      <button class="bouton ${pil.sms_auto !== false ? "plein" : ""}" data-pilote="sms_auto">${pil.sms_auto !== false ? "● SMS auto ON" : "○ SMS auto OFF"}</button>
     </div>
     <dl class="infos"><dt>Mails / jour</dt><dd>${esc(pil.mails_par_jour)} (${esc(pil.envoi_debut)}–${esc(pil.envoi_fin)})</dd>
     <dt>Jours off</dt><dd>${esc((pil.jours_off || []).join(", ") || "aucun")}</dd>
@@ -957,7 +967,7 @@ function appliquerPilotage(toml) {
   const au = (S.donnees.automatisation ||= {});
   const pil = (au.pilotage ||= {});
   const val = (k) => { const m = new RegExp(`^${k}\\s*=\\s*(.+?)\\s*(#.*)?$`, "m").exec(toml); return m ? m[1] : null; };
-  for (const k of ["actif", "envoi_mails"]) { const v = val(k); if (v === "true" || v === "false") pil[k] = v === "true"; }
+  for (const k of ["actif", "envoi_mails", "sms_auto"]) { const v = val(k); if (v === "true" || v === "false") pil[k] = v === "true"; }
   const n = val("mails_par_jour");
   if (n && /^\d+$/.test(n)) pil.mails_par_jour = +n;
   const off = val("jours_off");
