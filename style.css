@@ -78,8 +78,8 @@ h3 { font-size: 15px; }
 @media (max-width: 760px) {
   .onglets { position: fixed; bottom: 0; left: 0; right: 0; margin: 0; background: var(--surface); border-top: 1px solid var(--ligne);
     padding: 4px 4px calc(4px + env(safe-area-inset-bottom)); justify-content: space-around; z-index: 30; }
-  .onglets button { flex-direction: column; gap: 0; color: var(--doux); font-size: 11px; padding: 6px 4px; flex: 1; }
-  .onglets button .ic { font-size: 19px; }
+  .onglets button { flex-direction: column; gap: 0; color: var(--doux); font-size: 10.5px; padding: 6px 2px; flex: 1; }
+  .onglets button .ic { font-size: 18px; }
   .onglets button.actif { background: var(--vert-clair); color: var(--vert); }
   .onglets .badge { position: absolute; transform: translate(14px, -4px); background: var(--chaud); color: #fff; }
   body { padding-bottom: calc(70px + env(safe-area-inset-bottom)); }
@@ -269,3 +269,28 @@ details.sec > .md, details.sec > .contenu { padding: 0 14px 12px; }
 .notif-item .titre { font-weight: 600; }
 .notif-item .detail { color: var(--doux); font-size: 13px; margin-top: 2px; white-space: pre-wrap; }
 .notif-item .q { color: var(--doux); font-size: 12px; white-space: nowrap; }
+
+/* Checklist interactive et onglet À venir */
+.checklist-filtres { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
+.checklist-filtres button { border: 1px solid var(--ligne); background: var(--surface-2); border-radius: 20px; padding: 4px 11px; font-size: 13px; color: var(--doux); }
+.checklist-filtres button.actif { background: var(--vert); color: #fff; border-color: var(--vert); font-weight: 600; }
+@media (prefers-color-scheme: dark) { .checklist-filtres button.actif { color: #0d1a12; } }
+.checklist-sous-titre { font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: var(--doux); margin: 14px 0 8px; }
+.checklist-sous-titre:first-child { margin-top: 4px; }
+.checklist-item { display: grid; grid-template-columns: auto 1fr auto; gap: 6px 10px; align-items: center; padding: 11px 12px; border: 1px solid var(--ligne); border-radius: 10px; background: var(--surface-2); }
+.checklist-item.cliquable { cursor: pointer; }
+.checklist-item.cliquable:hover { border-color: color-mix(in srgb, var(--vert) 40%, var(--ligne)); }
+.checklist-item.chaude { border-left: 4px solid var(--chaud); }
+.checklist-item.fait { opacity: .62; background: var(--surface); }
+.checklist-item.fait .nom { text-decoration: line-through; color: var(--doux); }
+.checklist-item .nom { font-weight: 650; }
+.checklist-item .meta { font-size: 13px; color: var(--doux); }
+.checklist-item .actions { display: flex; gap: 6px; align-items: center; }
+.checklist-item .puces { grid-column: 2 / -1; }
+.check-wrap { display: inline-flex; align-items: center; justify-content: center; padding: 2px; cursor: pointer; }
+.check-input { width: 20px; height: 20px; margin: 0; accent-color: var(--vert-2); cursor: pointer; flex: none; }
+.checklist-meta-fait { color: var(--vert-2); font-size: 12.5px; font-weight: 600; margin-top: 2px; }
+.avenir-jour .avenir-tete { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.avenir-jour .avenir-tete h2 { margin: 0; }
+.pause-bandeau { border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; background: var(--info-clair); border: 1px solid color-mix(in srgb, var(--info) 25%, transparent); font-size: 14px; }
+.avenir-recap { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }

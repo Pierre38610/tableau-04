@@ -16,11 +16,13 @@ const CONFIG = {
   donnees: "suivi/donnees.json",
   appels: "suivi/appels.json",
   brief: "suivi/brief.json",
+  taches: "suivi/taches.json",
+  smsQueue: "suivi/sms_queue.json",
   pilotage: "automation/pilotage.toml",
   visites: "https://suivi-tableau.pierrecassagnettes.workers.dev/visites",
   rafraichir: 120000,
 };
-const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu", notifsVu: "t04_notifs_vu", alertesFermees: "t04_alertes_fermees" };
+const LS = { jeton: "t04_jeton", attente: "t04_attente", donnees: "t04_donnees", journal: "t04_journal", appareil: "t04_appareil", brief: "t04_brief", briefVu: "t04_brief_vu", notifsVu: "t04_notifs_vu", alertesFermees: "t04_alertes_fermees", taches: "t04_taches", tachesAttente: "t04_taches_attente", smsQueue: "t04_sms_queue" };
 
 const RESULTATS = [
   { k: "pas_repondu", l: "Pas répondu", g: "non" },
@@ -79,6 +81,8 @@ const S = {
   donnees: lireLS(LS.donnees),
   brief: lireLS(LS.brief),
   journal: lireLS(LS.journal) || { version: 1, prospects: {} },
+  taches: lireLS(LS.taches) || { version: 1, cochees: {} },
+  smsQueue: lireLS(LS.smsQueue),
   sha: null,
   visites: null, // {slug: [{d, e, appareil, ville}]} en direct ; null = indisponible (on prend donnees.json)
   vue: "jour",
@@ -89,6 +93,9 @@ const S = {
   ouvert: null,
   scriptPour: "",
   notifFiltre: "tout",
+  checklistFiltre: "tout",
+  avenirHorizon: "14",
+  avenirFiltre: "tout",
   sync: { etat: "ok", texte: "", quand: null },
   erreurVisites: "",
   enCours: false,
@@ -258,6 +265,16 @@ async function lireBrief() {
     return null;
   }
 }
+async function lireSmsQueue() {
+  try {
+    const r = await gh(CONFIG.smsQueue, {}, "application/vnd.github.raw+json");
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    if (e instanceof ErreurAcces) throw e;
+    return null;
+  }
+}
 async function lireFichier(chemin) {
   const r = await gh(chemin);
   if (r.status === 404) return { texte: null, sha: null };
@@ -334,24 +351,84 @@ async function pousser() {
   throw new Error("conflit d'écriture répété");
 }
 
+function tachesAttente() { return lireLS(LS.tachesAttente) || {}; }
+function fusionTaches(a, b) {
+  const out = { version: 1, cochees: {} };
+  for (const src of [a, b]) {
+    for (const [id, ent] of Object.entries((src && src.cochees) || {})) {
+      if (!ent) continue;
+      const cur = out.cochees[id];
+      if (!cur || (ent.quand || "") >= (cur.quand || "")) out.cochees[id] = { ...ent };
+    }
+  }
+  return out;
+}
+async function pousserTaches() {
+  const file = tachesAttente();
+  const ids = Object.keys(file);
+  if (!ids.length) return;
+  for (let essai = 0; essai < 4; essai++) {
+    const { texte, sha } = await lireFichier(CONFIG.taches);
+    const distant = texte ? JSON.parse(texte) : { version: 1, cochees: {} };
+    const t = fusionTaches(distant, { version: 1, cochees: file });
+    t.maj = isoLocal();
+    const resume = ids.slice(0, 3).map((k) => `${k.split(":").slice(1).join(":")} (${file[k].fait ? "fait" : "à faire"})`).join(" ; ") + (ids.length > 3 ? ` (+${ids.length - 3})` : "");
+    const r = await ecrireFichier(CONFIG.taches, JSON.stringify(t, null, 1) + "\n", sha, `tâches (${appareil()}) : ${resume}`);
+    if (r.conflit) continue;
+    const reste = tachesAttente();
+    for (const k of ids) {
+      if (reste[k] && reste[k].quand === file[k].quand) delete reste[k];
+    }
+    ecrireLS(LS.tachesAttente, reste);
+    S.taches = fusionTaches(t, { version: 1, cochees: reste });
+    ecrireLS(LS.taches, S.taches);
+    return;
+  }
+  throw new Error("conflit d'écriture tâches répété");
+}
+async function basculerTache(id, fait, label = "") {
+  const f = tachesAttente();
+  f[id] = { fait: Boolean(fait), quand: isoLocal(), par: appareil() };
+  ecrireLS(LS.tachesAttente, f);
+  S.taches = fusionTaches(S.taches, { version: 1, cochees: f });
+  ecrireLS(LS.taches, S.taches);
+  rendre();
+  await synchroniser(true);
+  const txt = Object.keys(tachesAttente()).length ? "Enregistré sur l'appareil" : (fait ? `Coché : ${label || id} ✓` : "Décoché ✓");
+  toast(txt);
+}
+
 async function synchroniser(silencieux = false) {
   if (!S.jeton || S.enCours) return;
   S.enCours = true;
   etatSync("attente", "Synchronisation…");
   try {
     await pousser();
-    const [d, jf, v, pt, br] = await Promise.all([lireDonnees(), lireFichier(CONFIG.appels), lireVisites(), lireFichier(CONFIG.pilotage).catch(() => ({})), lireBrief()]);
+    await pousserTaches();
+    const [d, jf, tf, v, pt, br, sq] = await Promise.all([
+      lireDonnees(),
+      lireFichier(CONFIG.appels),
+      lireFichier(CONFIG.taches).catch(() => ({ texte: null })),
+      lireVisites(),
+      lireFichier(CONFIG.pilotage).catch(() => ({})),
+      lireBrief(),
+      lireSmsQueue(),
+    ]);
     if (d) S.donnees = d;
     if (br) { S.brief = br; ecrireLS(LS.brief, br); }
+    if (sq) { S.smsQueue = sq; ecrireLS(LS.smsQueue, sq); }
     if (S.donnees && pt && pt.texte) appliquerPilotage(pt.texte);
     if (S.donnees) ecrireLS(LS.donnees, S.donnees);
     const distant = jf.texte ? JSON.parse(jf.texte) : { version: 1, prospects: {} };
     S.journal = fusion(distant, journalAttente());
     S.sha = jf.sha;
     ecrireLS(LS.journal, S.journal);
+    const distantT = tf && tf.texte ? JSON.parse(tf.texte) : { version: 1, cochees: {} };
+    S.taches = fusionTaches(distantT, { version: 1, cochees: tachesAttente() });
+    ecrireLS(LS.taches, S.taches);
     S.visites = v;
     S.sync.quand = new Date();
-    const n = attente().length;
+    const n = attente().length + Object.keys(tachesAttente()).length;
     etatSync(n ? "erreur" : "ok", n ? `${n} en attente` : `À jour ${pad(S.sync.quand.getHours())}:${pad(S.sync.quand.getMinutes())}`);
     rendre();
   } catch (e) {
@@ -359,7 +436,7 @@ async function synchroniser(silencieux = false) {
       etatSync("erreur", "Jeton refusé");
       rendreAcces("GitHub refuse le jeton enregistré sur cet appareil (expiré ou supprimé ?). Colle un nouveau jeton.");
     } else {
-      const n = attente().length;
+      const n = attente().length + Object.keys(tachesAttente()).length;
       etatSync("erreur", navigator.onLine === false ? `Hors ligne${n ? ` · ${n} en attente` : ""}` : `Erreur${n ? ` · ${n} en attente` : ""}`);
       if (!silencieux) toast(`Synchronisation impossible : ${e.message || e}`);
       rendre();
@@ -398,6 +475,7 @@ function evenements(cle) { return ((S.journal.prospects || {})[cle] || []).filte
 function etatProspect(p, evs) {
   const st = p.statut_csv || "";
   if (/Ne plus contacter/i.test(st) && !evs.some((e) => e.type === "signe")) return { etat: "ferme", prochaine: null, fin: "Ne plus contacter (CSV)" };
+  if (/Adresse invalide/i.test(st) && !evs.some((e) => e.type === "signe")) return { etat: "ferme", prochaine: null, fin: "Adresse invalide" };
   const envoye = p.envoi && new Date(p.envoi) <= new Date();
   if (!p.n && !envoye) {
     if (/^Mail programmé/.test(st)) return { etat: "programme", prochaine: null };
@@ -519,8 +597,131 @@ function boutonsContact(p, compact = false) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Vue « Aujourd'hui »
+// Vue « Aujourd'hui » (checklist interactive) et vue « À venir »
 // ---------------------------------------------------------------------------------------------------------------------
+function enPausePlan(plan, iso) {
+  const p = (plan && plan.pause_contacts) || [];
+  return p.length === 2 && iso >= p[0] && iso <= p[1];
+}
+function canalEcritProspect(p) {
+  if (p.tel && p.tel_type === "mobile") return "sms";
+  const ok = (v) => v && String(v).trim().toLowerCase() !== "aucun";
+  if (ok(p.formulaire)) return "formulaire";
+  if (ok(p.facebook)) return "facebook";
+  if (String(p.formulaire || "").trim().toLowerCase() === "aucun" && String(p.facebook || "").trim().toLowerCase() === "aucun") return "aucun";
+  return "site";
+}
+function smsQueueDuJour() {
+  const map = new Map();
+  const sq = S.smsQueue;
+  if (!sq || sq.date !== auj()) return map;
+  for (const it of [...(sq.items || []), ...(sq.reserve || [])]) {
+    if (it && it.cle) map.set(String(it.cle).toLowerCase(), it);
+  }
+  return map;
+}
+function planPourDate(iso, P) {
+  const plan = (S.donnees && S.donnees.plan) || {};
+  const pause = enPausePlan(plan, iso);
+  const dObj = new Date(iso + "T12:00");
+  const dow = dObj.getDay(); // 0=dim, 1=lun..6=sam
+  const jPlan = (plan.jours || {})[iso] || {};
+  const toiTxt = [...(jPlan.toi || [])];
+  const codes = [...(jPlan.agents || [])];
+  for (const r of plan.recurrent || []) {
+    if (iso < (r.depuis || "0000") || iso > (r.jusqu_au || "9999")) continue;
+    if (r.hors_pause && pause) continue;
+    if (r.jours === "lundi" && dow !== 1) continue;
+    if (r.jours === "ouvres" && (dow === 0 || dow === 6)) continue;
+    for (const t of r.toi || []) toiTxt.push(t);
+    for (const a of r.agents || []) if (!codes.includes(a)) codes.push(a);
+  }
+  if (iso === auj()) {
+    const bj = briefDuJour();
+    const bjCodes = new Set((bj && bj.missions) || []);
+    const dus = (P || []).filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= iso);
+    const aForm = !pause && dus.some((p) => p.prochaine.etape === "appel1" && ["formulaire", "site", "aucun"].includes(canalEcritProspect(p)));
+    if ((aForm || bjCodes.has("M2")) && !codes.includes("M2")) codes.unshift("M2");
+    const manquants = !pause && (P || []).some((p) => !["ferme", "client", "sans_suite"].includes(p.etat) && (!p.facebook || !p.formulaire || !p.agence_web));
+    if ((manquants || bjCodes.has("M1")) && dow !== 0 && dow !== 6 && !codes.includes("M1")) codes.unshift("M1");
+    const aRdv = (P || []).some((p) => p.contacte && ouvert(p) && (["interesse", "rdv", "a_rappeler"].includes(p.etat) || (p.nouveau && p.sig.chaleur >= 3)));
+    if ((aRdv || bjCodes.has("M9")) && !codes.includes("M9")) codes.push("M9");
+  }
+  const titres = plan.missions || {};
+  const dFr = `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+  const toi = toiTxt.map((texte, idx) => ({ id: `${iso}:toi:${idx}`, texte }));
+  const missions = codes.map((code) => ({
+    id: `${iso}:mission:${code}`,
+    code,
+    titre: titres[code] || code,
+    consigne: `Lis 04 calculateurs_de_devis/AGENT_IA_PLAN_0_EURO.md et fais la mission ${code} pour aujourd'hui (${dFr}).`,
+  }));
+  return { pause, toi, missions };
+}
+function tacheEtat(id) {
+  const ent = ((S.taches && S.taches.cochees) || {})[id];
+  return ent && ent.fait ? ent : null;
+}
+function metaFait(par, quand, note = "") {
+  const bits = [par || "", quand ? quandCourt(new Date(quand)) : "", note || ""].filter(Boolean);
+  return bits.length ? `<div class="checklist-meta-fait">✓ ${esc(bits.join(" · "))}</div>` : "";
+}
+function carteTachePlan(item) {
+  const etat = tacheEtat(item.id);
+  const fait = Boolean(etat);
+  return `<div class="checklist-item${fait ? " fait" : ""}">
+    <label class="check-wrap"><input type="checkbox" class="check-input" data-tache-id="${esc(item.id)}" data-tache-label="${esc(item.texte.slice(0, 40))}" ${fait ? "checked" : ""}></label>
+    <div><div class="nom">${esc(item.texte)}</div>${fait ? metaFait(etat.par, etat.quand, etat.note) : ""}</div>
+    <div class="actions"><span class="puce info">Plan</span></div>
+  </div>`;
+}
+function carteMissionAgent(m) {
+  const etat = tacheEtat(m.id);
+  const fait = Boolean(etat);
+  return `<div class="checklist-item${fait ? " fait" : ""}">
+    <label class="check-wrap"><input type="checkbox" class="check-input" data-tache-id="${esc(m.id)}" data-tache-label="${esc(m.code + " · " + m.titre)}" ${fait ? "checked" : ""}></label>
+    <div><div class="nom">${esc(m.code)} · ${esc(m.titre)}</div>${fait ? metaFait(etat.par, etat.quand, etat.note) : `<div class="meta">Agent navigateur</div>`}</div>
+    <div class="actions">${boutonCopier(m.consigne)}</div>
+  </div>`;
+}
+function evFaitAujourdhui(p, a) {
+  const ev = [...p.evs].reverse().find((e) => ["appel", "mail_cloture", "rdv_fait", "sms", "message"].includes(e.type) && (e.quand || "").startsWith(a));
+  if (ev) return ev;
+  if (p.message_ecrit && String(p.message_ecrit).startsWith(a)) {
+    return { id: null, type: "message", quand: a, par: "Agent (CSV)", texte: String(p.message_ecrit) };
+  }
+  return null;
+}
+function puceCanalProspect(p, smsMap) {
+  const pr = p.prochaine || {};
+  if (pr.etape === "cloture") return `<span class="puce">✉ Mail de clôture</span>`;
+  if (pr.etape === "rappel" || pr.etape === "rdv") return `<span class="puce tiede">${esc(libProchaine(p))}</span>`;
+  const canal = canalEcritProspect(p);
+  if (canal === "sms") {
+    const q = smsMap && smsMap.get(String(p.cle).toLowerCase());
+    if (q && q.statut === "en_attente" && q.prevu_apres) return `<span class="puce info">🤖 SMS auto prévu ${esc(q.prevu_apres.slice(11, 16))}</span>`;
+    return `<span class="puce info">💬 SMS</span>`;
+  }
+  if (canal === "formulaire") return `<span class="puce">🌐 Formulaire (M2)</span>`;
+  if (canal === "facebook") return `<span class="puce">📘 Facebook</span>`;
+  if (canal === "aucun") return `<span class="puce">⏭ Aucun canal</span>`;
+  return `<span class="puce">🌐 Site (M2)</span>`;
+}
+function carteChecklistProspect(p, opts = {}) {
+  const { faitEv = null, smsMap = null, extra = "" } = opts;
+  const fait = Boolean(faitEv);
+  const chaud = !fait && p.sig.chaleur >= 2 && p.nouveau;
+  const meta = [p.ville, p.gerant, p.tel && `${p.tel} (${p.tel_type})`].filter(Boolean).map(esc).join(" · ");
+  const etape = (p.prochaine && p.prochaine.etape) || "appel1";
+  const canal = canalEcritProspect(p);
+  const faitInfo = fait ? metaFait(`${libelleEv(faitEv)}${faitEv.par ? " · " + faitEv.par : ""}`, (faitEv.quand || "").length > 10 ? faitEv.quand : "") : "";
+  return `<div class="checklist-item cliquable${chaud ? " chaude" : ""}${fait ? " fait" : ""}" data-fiche="${esc(p.cle)}">
+    <label class="check-wrap" data-stop><input type="checkbox" class="check-input" data-check-prospect="${esc(p.cle)}" data-etape="${esc(etape)}" data-canal="${esc(canal)}" ${fait ? "checked" : ""} data-stop></label>
+    <div><div class="nom">${p.n ? `<span class="num">${p.n}.</span> ` : ""}${esc(p.nom)} ${extra}</div><div class="meta">${meta}</div>${faitInfo}</div>
+    <div class="actions">${boutonsContact(p, true)}</div>
+    <div class="puces">${fait ? "" : puceCanalProspect(p, smsMap)}${!fait && p.prochaine && p.prochaine.date && p.prochaine.date < auj() ? `<span class="puce chaud">${esc(libProchaine(p))}</span>` : ""}${puceDemo(p)}</div>
+  </div>`;
+}
 function carte(p, extra = "") {
   const chaud = p.sig.chaleur >= 2 && p.nouveau;
   const meta = [p.ville, p.gerant, p.tel && `${p.tel} (${p.tel_type})`].filter(Boolean).map(esc).join(" · ");
@@ -540,12 +741,15 @@ function triAppels(a, b) {
 function rendreJour() {
   const P = tous();
   const a = auj();
+  const smsMap = smsQueueDuJour();
+  const planJour = planPourDate(a, P);
   const actifs = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date);
   const jour = actifs.filter((p) => p.prochaine.date === a).sort(triAppels);
   const retard = actifs.filter((p) => p.prochaine.date < a).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
   const avenir = actifs.filter((p) => p.prochaine.date > a && p.prochaine.date <= ajoutJours(a, 7)).sort((x, y) => x.prochaine.date.localeCompare(y.prochaine.date) || triAppels(x, y));
-  const faits = P.filter((p) => p.evs.some((e) => ["appel", "mail_cloture", "rdv_fait", "sms", "message"].includes(e.type) && (e.quand || "").startsWith(a)));
+  const faits = P.filter((p) => Boolean(evFaitAujourdhui(p, a)));
   const listes = new Set([...jour, ...retard].map((p) => p.cle));
+  const faitsJour = faits.filter((p) => !listes.has(p.cle));
   const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 3 && p.sig.derniereMain
     && (Date.now() - p.sig.derniereMain) < 10 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniereMain - x.sig.derniereMain);
   const sansDate = P.filter((p) => p.contacte && ["interesse", "a_rappeler", "rdv"].includes(p.etat) && !(p.prochaine && p.prochaine.date));
@@ -556,27 +760,148 @@ function rendreJour() {
   const ouverts = contactes.filter((p) => p.sig.chaleur >= 1).length;
   const clients = P.filter((p) => p.etat === "client").length;
   const rdv = P.filter((p) => p.etat === "rdv").length;
+
+  const toiFaites = planJour.toi.filter((t) => tacheEtat(t.id)).length;
+  const missionsFaites = planJour.missions.filter((m) => tacheEtat(m.id)).length;
+  const totalChecklist = planJour.toi.length + planJour.missions.length + jour.length + faitsJour.length;
+  const faitsChecklist = toiFaites + missionsFaites + faitsJour.length;
+  const restantesChecklist = totalChecklist - faitsChecklist;
+
+  const flt = (itFait) => S.checklistFiltre === "tout" || (S.checklistFiltre === "restantes" ? !itFait : itFait);
+  const toiVis = [...planJour.toi].sort((x, y) => Number(!!tacheEtat(x.id)) - Number(!!tacheEtat(y.id))).filter((x) => flt(!!tacheEtat(x.id)));
+  const missionsVis = [...planJour.missions].sort((x, y) => Number(!!tacheEtat(x.id)) - Number(!!tacheEtat(y.id))).filter((x) => flt(!!tacheEtat(x.id)));
+  const prospectsVis = [
+    ...(S.checklistFiltre !== "faites" ? jour.map((p) => ({ p, ev: null })) : []),
+    ...(S.checklistFiltre !== "restantes" ? faitsJour.map((p) => ({ p, ev: evFaitAujourdhui(p, a) })) : []),
+  ];
+
   const dateLongue = new Date().toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
   let h = `<div class="titre-page"><h1>${esc(dateLongue.charAt(0).toUpperCase() + dateLongue.slice(1))}</h1>${cal ? `<span class="doux">${inline(cal.quoi)}</span>` : ""}</div>`;
   h += alertes();
   h += `<div class="kpis">
-    <div class="kpi accent"><div class="v">${faits.length}/${jour.length + faits.filter((p) => !listes.has(p.cle)).length}</div><div class="l">actions faites aujourd'hui</div></div>
+    <div class="kpi accent"><div class="v">${faitsChecklist}/${totalChecklist}</div><div class="l">tâches faites aujourd'hui</div></div>
     <div class="kpi"><div class="v">${retard.length}</div><div class="l">en retard</div></div>
     <div class="kpi"><div class="v">${ouverts}/${contactes.length}</div><div class="l">démos ouvertes</div></div>
     <div class="kpi"><div class="v">${rdv}</div><div class="l">RDV en cours</div></div>
     <div class="kpi"><div class="v">${clients}</div><div class="l">client(s) · ${Math.max(0, 3 - clients)} place(s) pionnier</div></div>
   </div>`;
   if (chauds.length) h += `<section class="bloc"><h2>🔥 Mains levées : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Plan à 0 € : uniquement les vraies mains levées (réponse humaine au mail, réponse SMS ou démo testée). Les simples vues et réponses automatiques reçoivent le SMS normal.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniereMain))}</span>`)).join("")}</div></section>`;
-  h += `<section class="bloc"><h2>✍️ À faire aujourd'hui <span class="compte">${jour.length}</span></h2><p class="doux petit">Message écrit = SMS (mobile) ou message Facebook / formulaire (les formulaires : agent navigateur, mission M2). Les textes prêts sont dans le brief de 8 h.</p>`;
-  h += jour.length ? `<div class="cartes">${jour.map((p) => carte(p)).join("")}</div>` : `<p class="vide">Rien de prévu aujourd'hui${retard.length ? " (voir les retards ci-dessous)" : ""}.</p>`;
+
+  h += `<section class="bloc"><h2>☑️ Checklist du jour <span class="compte">${restantesChecklist} restante(s) / ${totalChecklist}</span></h2>
+    <p class="doux petit">Les SMS envoyés par l'eSIM, les formulaires M2 et les missions cochées par les agents se cochent tout seuls ici.</p>
+    <div class="checklist-filtres">${[
+      ["tout", `Tout (${totalChecklist})`],
+      ["restantes", `Restantes (${restantesChecklist})`],
+      ["faites", `Faites (${faitsChecklist})`],
+    ].map(([k, l]) => `<button class="${S.checklistFiltre === k ? "actif" : ""}" data-checklist-filtre="${k}">${esc(l)}</button>`).join("")}</div>`;
+  if (!totalChecklist) {
+    h += `<p class="vide">Rien de prévu aujourd'hui${retard.length ? " (voir les retards ci-dessous)" : ""}.</p>`;
+  } else if (!toiVis.length && !missionsVis.length && !prospectsVis.length) {
+    h += `<p class="vide">${S.checklistFiltre === "restantes" ? "Tout est coché pour aujourd'hui 🎉" : "Aucune tâche cochée pour l'instant."}</p>`;
+  } else {
+    if (toiVis.length) h += `<div class="checklist-sous-titre">Tâches du plan (${toiVis.length})</div><div class="cartes">${toiVis.map(carteTachePlan).join("")}</div>`;
+    if (missionsVis.length) h += `<div class="checklist-sous-titre">Missions agents (${missionsVis.length})</div><div class="cartes">${missionsVis.map(carteMissionAgent).join("")}</div>`;
+    if (prospectsVis.length) h += `<div class="checklist-sous-titre">Prospects du jour (${prospectsVis.length})</div><div class="cartes">${prospectsVis.map(({ p, ev }) => carteChecklistProspect(p, { faitEv: ev, smsMap })).join("")}</div>`;
+  }
   h += `<details class="sec" style="margin:12px 0 0;box-shadow:none"><summary>Créneaux qui marchent et règles</summary>${md(d.conseils_appel || "")}</details></section>`;
-  if (retard.length) h += `<section class="bloc"><h2>⏳ En retard <span class="compte">${retard.length}</span></h2><div class="cartes">${retard.map((p) => carte(p)).join("")}</div></section>`;
+
+  if (retard.length) h += `<section class="bloc"><h2>⏳ En retard <span class="compte">${retard.length}</span></h2><div class="cartes">${retard.map((p) => carteChecklistProspect(p, { smsMap })).join("")}</div></section>`;
   if (sansDate.length) h += `<section class="bloc"><h2>📌 Sans date de rappel <span class="compte">${sansDate.length}</span></h2><p class="doux petit">Intéressés ou à rappeler : fixe une date (fiche → Autre action → Planifier un rappel).</p><div class="cartes">${sansDate.map((p) => carte(p)).join("")}</div></section>`;
-  h += `<div class="grille">`;
-  h += `<section class="bloc"><h2>✅ Déjà fait aujourd'hui <span class="compte">${faits.length}</span></h2>${faits.length ? `<div class="cartes">${faits.map((p) => carte(p, `<span class="doux petit">· ${esc(libelleEv(p.evs.filter((e) => (e.quand || "").startsWith(a)).pop()))}</span>`)).join("")}</div>` : `<p class="vide">Rien encore.</p>`}</section>`;
+
   h += `<section class="bloc"><h2>✉ Mails de prospection du jour <span class="compte">${mails.length}</span></h2>${mails.length ? `<ul class="chrono">${mails.map((p) => `<li data-fiche="${esc(p.cle)}"><span>✉</span><span>${esc(p.nom)} <span class="doux petit">${esc(p.ville)}</span></span><span class="q">${esc(p.envoi.slice(11, 16))}</span></li>`).join("")}</ul>` : `<p class="vide">Aucun mail programmé aujourd'hui.</p>`}</section>`;
-  h += `</div>`;
-  if (avenir.length) h += `<details class="sec"><summary>📅 7 prochains jours <span class="compte doux">${avenir.length}</span></summary><div class="contenu"><div class="cartes">${avenir.map((p) => carte(p)).join("")}</div></div></details>`;
+  h += `<section class="bloc avenir-recap"><div><b>📅 ${avenir.length} action(s) prospects</b> dans les 7 prochains jours (hors tâches du plan).</div><button class="bouton" data-vue="avenir">Voir l'onglet À venir →</button></section>`;
+  return h;
+}
+
+function rendreAvenir() {
+  const P = tous();
+  const a = auj();
+  const plan = (S.donnees && S.donnees.plan) || {};
+  const au = (S.donnees && S.donnees.automatisation) || {};
+  const stock = au.stock || {};
+  const actifs = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date > a);
+  const dans7 = actifs.filter((p) => p.prochaine.date <= ajoutJours(a, 7));
+  const clotures7 = dans7.filter((p) => p.prochaine.etape === "cloture").length;
+
+  const datesPlan = Object.keys(plan.jours || {}).filter((d) => d > a).sort();
+  const prochPlan = datesPlan[0] ? `${jourCourt(datesPlan[0])} (${datesPlan[0].slice(8, 10)}/${datesPlan[0].slice(5, 7)})` : "—";
+  const finHorizon = S.avenirHorizon === "plan" ? "2027-01-31" : ajoutJours(a, Number(S.avenirHorizon) || 14);
+
+  let h = `<div class="titre-page"><h1>À venir</h1><span class="doux">tâches du plan, missions agents et relances prospects</span></div>`;
+  h += `<div class="kpis">
+    <div class="kpi accent"><div class="v">${dans7.length}</div><div class="l">actions prospects (7 j)</div></div>
+    <div class="kpi"><div class="v">${clotures7}</div><div class="l">clôtures (7 j)</div></div>
+    <div class="kpi"><div class="v" style="font-size:18px">${esc(prochPlan)}</div><div class="l">prochaine date du plan</div></div>
+    <div class="kpi"><div class="v">~${esc(stock.jours ?? "?")} j</div><div class="l">stock (${esc(stock.total ?? "?")} prospects)</div></div>
+  </div>`;
+
+  h += `<div class="outils">
+    <div class="checklist-filtres" style="margin:0">
+      ${[["7", "7 jours"], ["14", "14 jours"], ["plan", "Tout le plan (→ 31/01)"]].map(([k, l]) => `<button class="${S.avenirHorizon === k ? "actif" : ""}" data-avenir-horizon="${k}">${esc(l)}</button>`).join("")}
+    </div>
+    <div class="checklist-filtres" style="margin:0;margin-left:auto">
+      ${[["tout", "Tout"], ["plan", "Plan & missions"], ["prospects", "Prospects"]].map(([k, l]) => `<button class="${S.avenirFiltre === k ? "actif" : ""}" data-avenir-filtre="${k}">${esc(l)}</button>`).join("")}
+    </div>
+  </div>`;
+
+  const parDate = new Map();
+  for (const p of actifs) {
+    const dt = p.prochaine.date;
+    if (dt <= finHorizon) {
+      if (!parDate.has(dt)) parDate.set(dt, []);
+      parDate.get(dt).push(p);
+    }
+  }
+
+  let pauseAffichee = false;
+  let joursAffiches = 0;
+  let cur = ajoutJours(a, 1);
+  while (cur <= finHorizon) {
+    const pj = planPourDate(cur, P);
+    const pros = (parDate.get(cur) || []).sort(triAppels);
+    const showPlan = S.avenirFiltre !== "prospects";
+    const showPros = S.avenirFiltre !== "plan";
+    const missionsFortes = pj.missions.filter((m) => m.code !== "M8");
+    const aM8 = pj.missions.some((m) => m.code === "M8");
+    const aContenu = (showPlan && (pj.toi.length || missionsFortes.length || aM8)) || (showPros && pros.length);
+
+    if (pj.pause && !pauseAffichee) {
+      pauseAffichee = true;
+      const pDeb = (plan.pause_contacts || [])[0] || "2026-12-22";
+      const pFin = (plan.pause_contacts || [])[1] || "2027-01-03";
+      h += `<div class="pause-bandeau">🎄 <b>Pause des fêtes (${pDeb.slice(8, 10)}/${pDeb.slice(5, 7)} → ${pFin.slice(8, 10)}/${pFin.slice(5, 7)}) :</b> aucun message aux prospects (ni SMS, ni formulaire, ni mail de prospection).</div>`;
+    }
+
+    if (aContenu) {
+      joursAffiches++;
+      const dObj = new Date(cur + "T12:00");
+      const titreJour = `${jourCourt(cur) === "demain" ? "Demain · " : ""}${JOURS_LONG[dObj.getDay()]} ${pad(dObj.getDate())}/${pad(dObj.getMonth() + 1)}`;
+      const compteurs = [
+        showPlan && pj.toi.length ? `${pj.toi.length} plan` : "",
+        showPlan && missionsFortes.length ? `${missionsFortes.length} mission(s)` : "",
+        showPros && pros.length ? `${pros.length} prospect(s)` : "",
+      ].filter(Boolean).join(" · ");
+      h += `<section class="bloc avenir-jour"><div class="avenir-tete"><h2>${esc(titreJour)}</h2><span class="compte doux">${esc(compteurs || "Suivi quotidien")}</span></div>`;
+      if (showPlan) {
+        if (pj.toi.length) h += `<div class="cartes" style="margin-bottom:8px">${pj.toi.map(carteTachePlan).join("")}</div>`;
+        if (missionsFortes.length) h += `<div class="cartes" style="margin-bottom:8px">${missionsFortes.map(carteMissionAgent).join("")}</div>`;
+        if (aM8) h += `<div class="puces" style="margin-bottom:8px"><span class="puce">🔄 M8 · Relever demandes Malt / ComeUp / Codeur</span></div>`;
+      }
+      if (showPros && pros.length) {
+        const prosHtml = `<div class="cartes">${pros.map((p) => carteChecklistProspect(p)).join("")}</div>`;
+        if (pros.length > 6 && cur > ajoutJours(a, 3)) {
+          h += `<details class="sec" style="margin:6px 0 0;box-shadow:none"><summary>${pros.length} prospects prévus ce jour-là</summary><div class="contenu">${prosHtml}</div></details>`;
+        } else {
+          h += prosHtml;
+        }
+      }
+      h += `</section>`;
+    }
+    cur = ajoutJours(cur, 1);
+  }
+
+  if (!joursAffiches) h += `<p class="vide">Rien de planifié sur cet horizon avec ce filtre.</p>`;
+  h += `<details class="sec"><summary>🗑 Suppression des démos non converties (J+45)</summary><div class="contenu md"><table><thead><tr><th>Vague</th><th>Envoi</th><th>Clôture</th><th>À supprimer à partir du</th></tr></thead><tbody>${((S.donnees && S.donnees.suppression) || []).map((c) => `<tr><td>${inline(c.vague)}</td><td>${inline(c.envoi)}</td><td>${inline(c.cloture)}</td><td>${inline(c.supprimer)}</td></tr>`).join("")}</tbody></table><p class="doux petit">Garder les démos des prospects qui ont répondu, pris RDV ou signé.</p></div></details>`;
   return h;
 }
 
@@ -1110,14 +1435,18 @@ function rendre() {
   document.querySelectorAll("#onglets button").forEach((b) => b.classList.toggle("actif", b.dataset.vue === S.vue));
   if (!S.donnees) { $("#app").innerHTML = `<p class="vide">${S.enCours ? "Chargement des données…" : "Pas encore de données (suivi/donnees.json absent du dépôt : lance « python automation/daily.py tableau » puis publie)."}</p>`; return; }
   const P = tous();
-  const n = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= auj()).length;
+  const a = auj();
+  const planJour = planPourDate(a, P);
+  const restPlan = planJour.toi.filter((t) => !tacheEtat(t.id)).length + planJour.missions.filter((m) => !tacheEtat(m.id)).length;
+  const restPros = P.filter((p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= a).length;
+  const n = restPlan + restPros;
   const b = $('#onglets button[data-vue="jour"]');
   let badge = $(".badge", b);
   if (n) { if (!badge) { badge = document.createElement("span"); badge.className = "badge"; b.appendChild(badge); } badge.textContent = n; } else if (badge) badge.remove();
   const focus = document.activeElement && document.activeElement.id === "recherche";
   majBadgeBrief();
   majBadgeNotifs();
-  const html = { brief: rendreBrief, jour: rendreJour, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
+  const html = { brief: rendreBrief, jour: rendreJour, avenir: rendreAvenir, prospects: rendreProspects, script: rendreScript, pilotage: rendrePilotage }[S.vue]();
   $("#app").innerHTML = html;
   if (focus) { const r = $("#recherche"); r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
   if (S.ouvert && !$("#volet").hidden && !S.saisie) ouvrirFiche(S.ouvert, true);
@@ -1143,6 +1472,12 @@ document.addEventListener("click", async (ev) => {
   if (t.closest("#btn-notifs")) return ouvrirNotifs();
   const nf = t.closest("[data-notif-filtre]");
   if (nf) { S.notifFiltre = nf.dataset.notifFiltre; return ouvrirNotifs(true); }
+  const cf = t.closest("[data-checklist-filtre]");
+  if (cf) { S.checklistFiltre = cf.dataset.checklistFiltre; return rendre(); }
+  const ah = t.closest("[data-avenir-horizon]");
+  if (ah) { S.avenirHorizon = ah.dataset.avenirHorizon; return rendre(); }
+  const af = t.closest("[data-avenir-filtre]");
+  if (af) { S.avenirFiltre = af.dataset.avenirFiltre; return rendre(); }
   const nv = t.closest("[data-notif-vue]");
   if (nv) { S.vue = nv.dataset.notifVue; fermerFiche(); window.scrollTo(0, 0); return rendre(); }
   const vue = t.closest("[data-vue]");
@@ -1188,8 +1523,35 @@ async function enregistrerSuppression(cle, id) {
   toast("Saisie annulée");
 }
 
-document.addEventListener("change", (ev) => {
+document.addEventListener("change", async (ev) => {
   const t = ev.target;
+  if (t.matches("input[data-tache-id]")) {
+    return basculerTache(t.dataset.tacheId, t.checked, t.dataset.tacheLabel || t.dataset.tacheId);
+  }
+  if (t.matches("input[data-check-prospect]")) {
+    const cle = t.dataset.checkProspect;
+    const etape = t.dataset.etape || "appel1";
+    const canal = t.dataset.canal || "sms";
+    if (t.checked) {
+      if (etape === "rappel" || etape === "rdv") {
+        t.checked = false;
+        return ouvrirFiche(cle);
+      }
+      const type = etape === "cloture" ? "mail_cloture" : (canal === "sms" ? "sms" : "message");
+      return enregistrer(cle, { type, texte: "Coché depuis la checklist" });
+    }
+    const p = tous().find((x) => x.cle === cle);
+    const evFait = p ? evFaitAujourdhui(p, auj()) : null;
+    if (!evFait || !evFait.id) {
+      t.checked = true;
+      return toast("Enregistré dans le CSV par l'agent (non modifiable ici)", 3500);
+    }
+    if (/MacroDroid|Agent/i.test(evFait.par || "") && !confirm(`Décocher cette action enregistrée par ${evFait.par} ?`)) {
+      t.checked = true;
+      return;
+    }
+    return enregistrerSuppression(cle, evFait.id);
+  }
   if (t.closest("#volet form")) S.saisie = true;
   if (t.id === "vague") { S.vague = t.value; return rendre(); }
   if (t.id === "tri") { S.tri = t.value; return rendre(); }
