@@ -51,7 +51,7 @@ TYPES.mail_recu = { k: "mail_recu", l: "Mail reçu", ic: "📩" };
 TYPES.alerte_ia = { k: "alerte_ia", l: "Triage IA", ic: "🤖" };
 const FINAUX = new Set(["pas_interesse", "ne_plus_contacter", "mauvais_numero"]);
 const JOINTS = new Set(["rappeler", "interesse", "rdv", "pas_interesse", "ne_plus_contacter"]);
-const AUTO_REPLY_RE = /r[ée]ponse\s+automatique|auto[- ]?reply|out\s+of\s+office|automatic\s+reply|accus[ée]\s+de\s+r[ée]ception|(nous\s+)?avons\s+bien\s+re[çc]u\s+votre\s+(demande|message|mail|e-?mail|courriel)|votre\s+(demande|message)\s+a\s+bien\s+[ée]t[ée]\s+(re[çc]u|enregistr[ée])|merci\s+(pour|de)\s+votre\s+(message|demande).*reviendrons|ne\s+pas\s+r[ée]pondre|no[- ]?reply|message\s+automatique|en\s+cong[ée]s?|fermeture\s+(annuelle|exceptionnelle)|actuellement\s+absent/i;
+const AUTO_REPLY_RE = /r[ée]ponse\s+automatique|auto[- ]?reply|out\s+of\s+office|automatic\s+reply|accus[ée]\s+de\s+r[ée]ception|^\s*votre\s+message\s+pour\s|copie\s+de\s+votre\s+message|(nous\s+)?avons\s+bien\s+re[çc]u\s+votre\s+(demande|message|mail|e-?mail|courriel)|votre\s+(demande|message)\s+a\s+bien\s+[ée]t[ée]\s+(re[çc]u|enregistr[ée])|merci\s+(pour|de)\s+votre\s+(message|demande).*reviendrons|ne\s+pas\s+r[ée]pondre|no[- ]?reply|message\s+automatique|en\s+cong[ée]s?|fermeture\s+(annuelle|exceptionnelle)|actuellement\s+absent/i;
 function estReponseAuto(r) {
   return Boolean(r && (r.auto || AUTO_REPLY_RE.test(`${r.objet || ""} ${r.extrait || ""}`)));
 }
@@ -527,11 +527,12 @@ function signaux(p) {
   const test = (p.signaux.demo_testee || []).filter((t) => !envoi || new Date(t.quand) >= envoi);
   const smsRep = evenements(p.cle).filter((e) => e.type === "sms_recu" && e.categorie !== "stop");
   const iaRep = evenements(p.cle).filter((e) => (e.type === "mail_recu" || e.type === "alerte_ia") && e.action_requise);
-  const datesMain = [...rep.map((r) => new Date(r.quand)), ...test.map((t) => new Date(t.quand)), ...smsRep.map((e) => new Date(e.quand)), ...iaRep.map((e) => new Date(e.quand))].filter((d) => !isNaN(d));
-  const dates = [...vis.map((v) => v.d), ...datesMain].filter((d) => !isNaN(d));
+  const datesMain = [...rep.map((r) => new Date(r.quand)), ...smsRep.map((e) => new Date(e.quand)), ...iaRep.map((e) => new Date(e.quand))].filter((d) => !isNaN(d));
+  const dates = [...vis.map((v) => v.d), ...test.map((t) => new Date(t.quand)), ...datesMain].filter((d) => !isNaN(d));
   const derniere = dates.length ? new Date(Math.max(...dates)) : null;
   const derniereMain = datesMain.length ? new Date(Math.max(...datesMain)) : null;
-  const chaleur = rep.length || test.length || smsRep.length || iaRep.length ? 3 : n.video || n.calcul ? 2 : n.vue ? 1 : 0;
+  // 3 = a répondu par mail ou SMS : les seuls que Pierre appelle (16/12/2026). 2 = a utilisé sa démo : SMS prioritaire, pas d'appel.
+  const chaleur = rep.length || smsRep.length || iaRep.length ? 3 : test.length || n.video || n.calcul ? 2 : n.vue ? 1 : 0;
   return { vis, n, rep, repAuto, test, smsRep, iaRep, derniere, derniereMain, chaleur, suivi: !!(p.slug && p.suivi_visites) };
 }
 
@@ -722,6 +723,15 @@ function carteChecklistProspect(p, opts = {}) {
     <div class="puces">${fait ? "" : puceCanalProspect(p, smsMap)}${!fait && p.prochaine && p.prochaine.date && p.prochaine.date < auj() ? `<span class="puce chaud">${esc(libProchaine(p))}</span>` : ""}${puceDemo(p)}</div>
   </div>`;
 }
+function suiteActifDemo(p, smsMap) {
+  const ecrit = p.evs.filter((e) => e.type === "sms" || e.type === "message").pop();
+  const q = smsMap && smsMap.get(String(p.cle).toLowerCase());
+  const l = ecrit ? `${ecrit.type === "sms" ? "SMS" : "message"} parti ${quandCourt(ecrit.quand)}, on attend sa réponse`
+    : q && q.statut === "en_attente" && q.prevu_apres ? `SMS auto prévu à ${q.prevu_apres.slice(11, 16)}`
+    : p.message_ecrit ? "message déjà envoyé, on attend sa réponse"
+    : canalEcritProspect(p) === "sms" ? "SMS prioritaire au prochain envoi" : "message écrit en priorité (pas de mobile)";
+  return `<span class="doux petit">· ${esc(l)}</span>`;
+}
 function carte(p, extra = "") {
   const chaud = p.sig.chaleur >= 2 && p.nouveau;
   const meta = [p.ville, p.gerant, p.tel && `${p.tel} (${p.tel_type})`].filter(Boolean).map(esc).join(" · ");
@@ -752,6 +762,8 @@ function rendreJour() {
   const faitsJour = faits.filter((p) => !listes.has(p.cle));
   const chauds = P.filter((p) => p.contacte && ouvert(p) && p.nouveau && p.sig.chaleur >= 3 && p.sig.derniereMain
     && (Date.now() - p.sig.derniereMain) < 10 * 86400000).sort((x, y) => y.sig.chaleur - x.sig.chaleur || y.sig.derniereMain - x.sig.derniereMain);
+  const actifsDemo = P.filter((p) => p.contacte && ouvert(p) && p.sig.chaleur === 2 && p.sig.derniere
+    && (Date.now() - p.sig.derniere) < 10 * 86400000).sort((x, y) => y.sig.test.length - x.sig.test.length || y.sig.derniere - x.sig.derniere);
   const sansDate = P.filter((p) => p.contacte && ["interesse", "a_rappeler", "rdv"].includes(p.etat) && !(p.prochaine && p.prochaine.date));
   const mails = P.filter((p) => (p.envoi || "").startsWith(a)).sort((x, y) => x.envoi.localeCompare(y.envoi));
   const d = S.donnees;
@@ -785,7 +797,9 @@ function rendreJour() {
     <div class="kpi"><div class="v">${rdv}</div><div class="l">RDV en cours</div></div>
     <div class="kpi"><div class="v">${clients}</div><div class="l">client(s) · ${Math.max(0, 3 - clients)} place(s) pionnier</div></div>
   </div>`;
-  if (chauds.length) h += `<section class="bloc"><h2>🔥 Mains levées : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Plan à 0 € : uniquement les vraies mains levées (réponse humaine au mail, réponse SMS ou démo testée). Les simples vues et réponses automatiques reçoivent le SMS normal.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniereMain))}</span>`)).join("")}</div></section>`;
+  if (chauds.length) h += `<section class="bloc"><h2>🔥 Ont répondu : à appeler <span class="compte">${chauds.length}</span></h2><p class="doux petit">Uniquement les prospects qui t'ont répondu par mail ou par SMS. Les réponses automatiques ne comptent pas.</p><div class="cartes">${chauds.map((p) => carte(p, `<span class="doux petit">· ${esc(quandCourt(p.sig.derniereMain))}</span>`)).join("")}</div></section>`;
+
+  if (actifsDemo.length) h += `<section class="bloc"><h2>🧮 Ont utilisé leur démo, sans répondre <span class="compte">${actifsDemo.length}</span></h2><p class="doux petit">Pas d'appel tant qu'ils n'ont pas répondu : un SMS adapté à ce qu'ils ont fait part en priorité le lendemain ouvré du mail (un seul SMS par prospect).</p><div class="cartes">${actifsDemo.map((p) => carte(p, suiteActifDemo(p, smsMap))).join("")}</div></section>`;
 
   h += `<section class="bloc"><h2>☑️ Checklist du jour <span class="compte">${restantesChecklist} restante(s) / ${totalChecklist}</span></h2>
     <p class="doux petit">Les SMS envoyés par l'eSIM, les formulaires M2 et les missions cochées par les agents se cochent tout seuls ici.</p>
@@ -967,7 +981,7 @@ function collecterNotifications() {
       items.push({ cat: "mail", ic: "📩", titre: `Mail reçu · ${p.nom}`, detail: r.extrait || r.sujet || "", quand: r.quand, fiche: p.cle, nonLu: estNouveau(r.quand) });
     }
     for (const t of p.sig.test || []) {
-      items.push({ cat: "mail", ic: "🔥", titre: `Démo testée · ${p.nom}`, detail: t.resume || "", quand: t.quand, fiche: p.cle, nonLu: estNouveau(t.quand) });
+      items.push({ cat: "mail", ic: "🧮", titre: `Démo testée · ${p.nom}`, detail: t.resume || "SMS prioritaire, pas d'appel sans réponse", quand: t.quand, fiche: p.cle, nonLu: estNouveau(t.quand) });
     }
     if (p.prochaine && (p.prochaine.etape === "rappel" || p.prochaine.etape === "rdv") && p.prochaine.date && p.prochaine.date <= auj()) {
       const q = `${p.prochaine.date}T${p.prochaine.heure || "09:00"}:00`;
@@ -1081,7 +1095,8 @@ function alertes() {
 // ---------------------------------------------------------------------------------------------------------------------
 const FILTRES = [
   { k: "contactes", l: "Contactés", f: (p) => p.contacte },
-  { k: "jour", l: "À appeler", f: (p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= auj() },
+  { k: "appeler", l: "À appeler (ont répondu)", f: (p) => p.contacte && ouvert(p) && (["a_rappeler", "interesse", "rdv"].includes(p.etat) || (p.nouveau && p.sig.chaleur >= 3)) },
+  { k: "jour", l: "Action due", f: (p) => p.contacte && ouvert(p) && p.prochaine && p.prochaine.date && p.prochaine.date <= auj() },
   { k: "ouvert", l: "Ont ouvert la démo", f: (p) => p.sig.chaleur >= 1 },
   { k: "chauds", l: "Intéressés / RDV", f: (p) => ["a_rappeler", "interesse", "rdv"].includes(p.etat) },
   { k: "clients", l: "Clients", f: (p) => p.etat === "client" },
